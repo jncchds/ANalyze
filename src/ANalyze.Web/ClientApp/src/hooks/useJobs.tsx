@@ -8,8 +8,27 @@ type LogListener = (lines: LogLine[]) => void
 const JobsContext = createContext<Record<string, JobProgress>>({})
 const LogContext = createContext<(fn: LogListener) => () => void>(() => () => {})
 
-/** While a scan runs, data shown on screen is refreshed this often (the scan stores its results as it goes). */
+/** While a scan walks, data shown on screen is refreshed this often (the walk stores its results as it goes). */
 const LIVE_REFRESH_MS = 10_000
+
+/** Jobs that end together (a scan and the integration syncs after it) cause one refresh, not one each. */
+const REFRESH_DELAY_MS = 400
+
+/** Nothing a job does changes these. */
+const SETTINGS = new Set(['me', 'config', 'settings', 'release-notes', 'host-paths', 'templates', 'rule-test', 'logs'])
+/** Read from the files or folders themselves: refreshed when a job is done, never while one works on the same disks. */
+const FROM_DISK = new Set(['disk', 'hex', 'meta', 'archive', 'backup-hex', 'backup-text'])
+/** What a walk changes while it runs: folders and their sizes. Searches, duplicates and the rest wait until it is done. */
+const WALKED = new Set(['entry', 'children', 'tree', 'roots', 'summary', 'overview'])
+
+export type Refresh = 'done' | 'step' | 'walk'
+
+/** Whether a query is refetched when a job ends ('done'), moves to its next phase ('step'), or every few seconds of a walk ('walk'). */
+export function refreshes(key: unknown, on: Refresh) {
+  if (typeof key !== 'string') return on === 'done'
+  if (on === 'walk') return WALKED.has(key)
+  return !SETTINGS.has(key) && (on === 'done' || !FROM_DISK.has(key))
+}
 
 /** One SignalR connection for the whole app; jobs that finish or move to their next step refresh cached data. */
 export function JobsProvider({ children }: { children: ReactNode }) {
@@ -17,21 +36,30 @@ export function JobsProvider({ children }: { children: ReactNode }) {
   const qc = useQueryClient()
   const conn = useRef<HubConnection | null>(null)
   const listeners = useRef(new Set<LogListener>())
+  const latest = useRef<Record<string, JobProgress>>({})
 
   useEffect(() => {
     const c = new HubConnectionBuilder().withUrl('/hubs/jobs').withAutomaticReconnect([0, 2000, 5000, 10000, 30000]).configureLogging(LogLevel.Warning).build()
     conn.current = c
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let pending: Refresh | undefined
+    const refresh = (on: Refresh) => {
+      pending = pending === 'done' ? 'done' : on
+      timer ??= setTimeout(() => {
+        const now = pending!
+        timer = pending = undefined
+        // A request still running is kept, not restarted.
+        qc.invalidateQueries({ predicate: (q) => refreshes(q.queryKey[0], now) }, { cancelRefetch: false })
+      }, REFRESH_DELAY_MS)
+    }
     const apply = (p: JobProgress) => {
-      setJobs((prev) => {
-        const before = prev[p.kind]
-        const finished = before && before.state !== p.state && (p.state === 'completed' || p.state === 'failed' || p.state === 'cancelled')
-        const nextStep = before && p.state === 'running' && before.phase !== p.phase
-        if (finished || nextStep) {
-          // Anything may have changed: sizes, categories, plans, annotations. A request still running is kept, not restarted.
-          setTimeout(() => qc.invalidateQueries(undefined, { cancelRefetch: false }), 100)
-        }
-        return { ...prev, [p.kind]: p }
-      })
+      const before = latest.current[p.kind]
+      latest.current = { ...latest.current, [p.kind]: p }
+      setJobs(latest.current)
+      if (!before) return
+      // Anything may have changed: sizes, categories, plans, annotations.
+      if (before.state !== p.state && (p.state === 'completed' || p.state === 'failed' || p.state === 'cancelled')) refresh('done')
+      else if (p.state === 'running' && before.phase !== p.phase) refresh('step')
     }
     c.on('progress', apply)
     c.on('logs', (lines: LogLine[]) => listeners.current.forEach((fn) => fn(lines)))
@@ -41,10 +69,14 @@ export function JobsProvider({ children }: { children: ReactNode }) {
       qc.invalidateQueries({ queryKey: [name] }, { cancelRefetch: false })
     })
     const load = () =>
-      c.invoke<JobProgress[]>('GetStatus').then((all) => setJobs(Object.fromEntries(all.map((j) => [j.kind, j])))).catch(() => {})
+      c.invoke<JobProgress[]>('GetStatus').then((all) => {
+          latest.current = Object.fromEntries(all.map((j) => [j.kind, j]))
+          setJobs(latest.current)
+        }).catch(() => {})
     c.onreconnected(load)
     c.start().then(load).catch(() => {})
     return () => {
+      clearTimeout(timer)
       c.stop()
     }
   }, [qc])
@@ -54,7 +86,9 @@ export function JobsProvider({ children }: { children: ReactNode }) {
     if (!scanRunning) return
     // Folders and sizes appear in the index during the walk: keep what is on screen current (only queries in use refetch).
     // A request that has not answered yet (slow disk) is left running instead of being cancelled and sent again.
-    const t = setInterval(() => qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'logs' }, { cancelRefetch: false }), LIVE_REFRESH_MS)
+    const t = setInterval(() => {
+      if (!document.hidden) qc.invalidateQueries({ predicate: (q) => refreshes(q.queryKey[0], 'walk') }, { cancelRefetch: false })
+    }, LIVE_REFRESH_MS)
     return () => clearInterval(t)
   }, [scanRunning, qc])
 

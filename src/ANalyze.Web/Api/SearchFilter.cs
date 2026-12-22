@@ -40,11 +40,29 @@ public sealed record SearchFilter
     public string? Sort { get; init; }
     public bool? Asc { get; init; }
 
+    private bool Folders => Dirs == true || EmptyDirs == true;
+
+    /// <summary>
+    /// No part of the filter narrows the search to a small range of an index (folder, extension, size, recent changes, content hash,
+    /// archives, folders only): every row has to be looked at.
+    /// </summary>
+    public bool NeedsScan => !Folders && string.IsNullOrWhiteSpace(Path) && string.IsNullOrWhiteSpace(Ext) && MinSize is null && MaxSize is null
+        && NewerThanDays is null && Duplicates != true && string.IsNullOrWhiteSpace(Extracted);
+
+    /// <summary>
+    /// The first <paramref name="wanted"/> of <paramref name="total"/> matches are found quicker by walking the index of the sort
+    /// column than by reading and sorting everything: the walk passes about wanted ÷ (share of matches) rows, each a random read,
+    /// so it must be a small part (2%) of the table.
+    /// </summary>
+    public bool PageFromIndex(long total, long wanted) =>
+        NeedsScan && (Sort ?? "size").ToLowerInvariant() is "size" or "mtime" && wanted * 50 <= total;
+
     /// <param name="extractions">Needed for <see cref="Extracted"/>.</param>
-    public IQueryable<Entry> Apply(IQueryable<Entry> q, IQueryable<ArchiveExtraction>? extractions = null)
+    /// <param name="others">Where <see cref="Duplicates"/> looks for the other copies (default: <paramref name="q"/>).</param>
+    public IQueryable<Entry> Apply(IQueryable<Entry> q, IQueryable<ArchiveExtraction>? extractions = null, IQueryable<Entry>? others = null)
     {
-        var all = q;
-        var dirs = Dirs == true || EmptyDirs == true;
+        var all = others ?? q;
+        var dirs = Folders;
         q = q.Where(e => e.IsDir == dirs && e.RelPath != "");
         if (RootId is { } root)
         {
@@ -219,9 +237,18 @@ public sealed record SearchFilter
             node == from ? to : base.VisitParameter(node);
     }
 
-    public IQueryable<Entry> Order(IQueryable<Entry> q)
+    /// <param name="fromIndex">
+    /// Sort sizes by the plain column, which the database can read in order from an index. Otherwise by an expression it cannot,
+    /// so that it does not pick that walk for a filter with few matches.
+    /// </param>
+    public IQueryable<Entry> Order(IQueryable<Entry> q, bool fromIndex = false)
     {
         var asc = Asc == true;
+        if (fromIndex && (Sort ?? "size").Equals("size", StringComparison.OrdinalIgnoreCase))
+        {
+            return asc ? q.OrderBy(e => e.Size) : q.OrderByDescending(e => e.Size);
+        }
+
         return (Sort ?? "size").ToLowerInvariant() switch
         {
             "name" => asc ? q.OrderBy(e => e.Name) : q.OrderByDescending(e => e.Name),

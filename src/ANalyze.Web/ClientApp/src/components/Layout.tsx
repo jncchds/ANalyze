@@ -171,7 +171,8 @@ export function Layout({ onLogout }: { onLogout?: () => void }) {
                 <>
                   <Divider />
                   <SectionTitle>Reclaimable</SectionTitle>
-                  {s.reclaimable.duplicates.bytes > 0 && (
+                  {!s.reclaimable && <div className="px-2 py-1 text-[0.8rem] muted">Calculating…</div>}
+                  {s.reclaimable && s.reclaimable.duplicates.bytes > 0 && (
                     <SidebarEntry
                       icon="👯"
                       title="Duplicates"
@@ -180,7 +181,7 @@ export function Layout({ onLogout }: { onLogout?: () => void }) {
                       onClick={() => navigate('/duplicates')}
                     />
                   )}
-                  {s.reclaimable.categories
+                  {s.reclaimable?.categories
                     .filter((c) => c.bytes > 0)
                     .map((c) => (
                       <SidebarEntry

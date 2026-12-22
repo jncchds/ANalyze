@@ -146,7 +146,13 @@ and whether processing runs; `/scan/cancel` stops both.
    then recompute the ancestors (`RecomputeAncestors`).
 2. **Detect**: `FileTypes.FromExtension`, or magic bytes of the first 4 KB when the extension is unknown. Until a file is detected, the API reports its type
    from the extension (`EntryDto.From`).
-3. **Categorize** (`Categorizer`): rules for every file in scope; precedence manual > rule > AI; tags always from rules.
+3. **Categorize** (`Categorizer`): rules for the files in scope; precedence manual > rule > AI; tags always from rules. After a walk only the files it
+   added or changed are evaluated, plus those that crossed the age of a "modified days" rule since the last pass (`RunIncremental`), as long as
+   the root's mark says every other file is up to date: `Settings["categorized:<rootId>"]` = rules fingerprint (`RuleEngine.Fingerprint`) + time
+   (`CategoryMarks`). The walker replaces the mark with a random `dirty:` one in the transaction of its first change and hands the changed ids over
+   in `ProcessRequest.Touched`; without them (cancelled, crashed, folder scan) or with other rules the next full scan evaluates everything, as it
+   always does when a rule uses the last access. **Code that changes facts of existing entries (size, times, name, category in bulk) outside the
+   walker must call `CategoryMarks.Clear`.**
 3b. **Archives** (`ArchiveIndexer`, with `FindExtractedArchives`): drops listings of archives that are gone or changed (with their members and
    extractions), then lists archives in scope without a current listing — `zip`/`zipx`/`rar`/`7z` by extension from their headers (CRC32 per
    file included), and with `ListStreamedArchives` also `tar`/`gz`/`tgz`/`bz2`/`xz`/`zst`… up to `StreamedArchiveMaxGb` by decompressing them
@@ -162,7 +168,8 @@ and whether processing runs; `/scan/cancel` stops both.
    another file with the same hash and a different identity (`SearchFilter.Duplicates`, `PlanBuilder.CreateDedupeAsync`), never just `FullHash != null`.
 5. **Duplicates** (`DuplicateFinder`, all roots): sizes with ≥ 2 distinct identities (`dev:inode`, or the row id where inodes are unavailable)
    → quick hash (XxHash3 of 3×64 KB + size) → full hash (XxHash128) only on quick-hash collisions; files ≤ 192 KB get the full hash directly.
-   Hard-link siblings share one hash computation. The candidate sizes go into a temp table (`DupSizes`) once; the size search reads only the
+   Hard-link siblings share one hash computation. The candidate sizes go into a temp table (`DupSizes`) once, without the sizes
+   whose files all have a full hash (nothing left to do), and only rows whose hashes change are written, so a scan without changes reads and writes no file rows here; the size search reads only the
    covering index `(IsDir, Size, IsSymlink, Inode, Dev)`, and the "not hashed yet" counts here and in step 4 read only the partial index
    `IX_Entries_Unhashed` (`Size` where `IsDir = 0 AND IsSymlink = 0 AND FullHash IS NULL`, named with `INDEXED BY`). Never add a scan-wide
    query that reads `Entries` rows in size order: on a disk-backed database that is one random read per file (tens of minutes for millions).
@@ -192,14 +199,23 @@ for 0.5 s and, while another process keeps a disk more than 50% busy, waits 10 s
 busy"); an exclusive job waiting ends the wait.
 
 Progress is reported to `JobBoard` (kinds `scan` and `processing`), throttled, and pushed through SignalR (`progress` events). The UI refetches what is on
-screen when a job changes phase and every 10 s while a scan runs, never cancelling a request still in flight (`cancelRefetch: false`).
+screen when a job ends or changes phase (close events are joined), and every 10 s while a scan walks and the tab is visible, never cancelling a
+request still in flight (`cancelRefetch: false`). What is refetched when is decided by the first part of the query key (`refreshes` in
+`hooks/useJobs.tsx`): during a walk only folders and their sizes; data read from the disk itself (folder listing, hex, metadata, archives) only when a
+job ended; settings never. A new query that a walk should keep current must be added to `WALKED` there.
 
 Whole-index aggregates (`/overview`, `/insights`, the sidebar's reclaimable space) go through `Caches` (singleton), stale-while-revalidate: a
 phase change only marks values stale; the next request gets the old value at once and starts one background computation per key (at most
 every 60 s, own connection / `DbContext`, not cancelled with the request), and when it is done SignalR sends `refreshed` with the key so the
-UI refetches. Only the very first request for a key waits. The aggregates over all files or a whole root read `Sql.FullScan(c)`
+UI refetches. Only the very first request for a key waits. `Caches.JsonAsync` (overview, insights, reclaimable space) also keeps the last value in
+`<DataDir>/cache/<key>.json` (used only by the same app version and database), so a restart starts with it; `/summary` leaves `reclaimable` out until
+it is known instead of making the sidebar wait. `/duplicates` without a filter and `/duplicates/folders` are cached with `fresh: true`: while no job
+runs, a stale value is recomputed before answering (at most 5 s), so a finished plan shows at once. The aggregates over all files or a whole root read `Sql.FullScan(c)`
 (`Entries e NOT INDEXED`; nothing extra on PostgreSQL, whose planner scans sequentially by itself): left alone SQLite walks an index on a low-selectivity column (IsDir, RootId, CategoryId, ParentId) and fetches
-every row in index order, random I/O that is many times slower on spinning or busy disks. The overview computes its breakdowns (totals,
+every row in index order, random I/O that is many times slower on spinning or busy disks. Insights are counted
+in one pass too: `InsightEndpoints.Condition` writes the `SearchFilter` parts they use as SQL (a test compares every insight with its search). Search
+(`BrowseEndpoints.FindAsync`) reads the table front to back when the filter needs every row (`SearchFilter.NeedsScan`), takes a page from the index of
+the sort column when there are enough matches (`PageFromIndex`), and counts only for the first page (`knownTotal` on the others). The overview computes its breakdowns (totals,
 category, kind, extension, age, size) in one grouped pass, and "heaviest folders" groups by `ParentId` before joining the top 25.
 
 ## Activity log

@@ -48,6 +48,26 @@ internal sealed class Walker : IDisposable
 
     public List<string> Unreadable { get; } = [];
 
+    /// <summary>Files this walk added or changed, for categorizing only those; null when it touched none (see <see cref="CategoryMarks"/>).</summary>
+    public TouchedFiles? Touched { get; private set; }
+
+    private void Touch(long id)
+    {
+        // In the walk's transaction: a crash can never leave changed files under a "categorized" mark.
+        Touched ??= new TouchedFiles(CategoryMarks.Read(_db, _rootId, _tx), CategoryMarks.SetDirty(_db, _rootId, _tx), []);
+        if (Touched.Ids is { } ids)
+        {
+            if (ids.Count < TouchedFiles.Max)
+            {
+                ids.Add(id);
+            }
+            else
+            {
+                Touched = Touched with { Ids = null };
+            }
+        }
+    }
+
     /// <summary>Directories being walked, outermost first (for running totals while a scan is in progress).</summary>
     private readonly List<Frame> _frames = [];
 
@@ -425,6 +445,11 @@ internal sealed class Walker : IDisposable
         p["@detected"].Value = isDir || !st.IsRegular;
         p["@files"].Value = isDir ? 0 : 1;
         var id = (long)_insert.ExecuteScalar()!;
+        if (!isDir)
+        {
+            Touch(id);
+        }
+
         Tick();
         return id;
     }
@@ -445,6 +470,7 @@ internal sealed class Walker : IDisposable
         p["@nlink"].Value = st.NLink;
         p["@detected"].Value = !st.IsRegular;
         p["@id"].Value = id;
+        Touch(id);
         Exec(_updateFile);
     }
 

@@ -80,11 +80,28 @@ public sealed class RuleEngine
 
     public RuleEngine(IEnumerable<Rule> rules)
     {
+        rules = rules.ToList();
         _rules = rules.Where(r => r.Enabled).OrderBy(r => r.Order).ThenBy(r => r.Id)
             .Select(r => new CompiledRule(r, Compile(r.Condition))).ToList();
     }
 
     public int Count => _rules.Count;
+
+    /// <summary>Identifies what the rules do (and the version of the code applying them): the same value gives the same result for the same facts and day.</summary>
+    public string Fingerprint() => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+        new
+        {
+            version = typeof(RuleEngine).Assembly.GetName().Version?.ToString(),
+            rules = _rules.Select(r => new { r.Rule.Condition, r.Rule.CategoryId, r.Rule.Tags, r.Rule.StopProcessing }),
+        })))[..32];
+
+    /// <summary>The day counts "modified days" clauses compare with: a file's result can change without a change of the file when it gets that old.</summary>
+    public IReadOnlyList<long> ModifiedDays() => Clauses(RuleField.ModifiedDays).Select(c => ParseLong(c.Value?.Trim() ?? "")).OfType<long>().Distinct().ToList();
+
+    /// <summary>Some rule looks at the last access, which changes without the file changing.</summary>
+    public bool UsesAccessTime => Clauses(RuleField.AccessedDays).Any();
+
+    private IEnumerable<RuleClause> Clauses(RuleField field) => _rules.SelectMany(r => r.Rule.Condition.Clauses).Where(c => c.Field == field);
 
     public RuleResult Evaluate(in EntryFacts f, long now)
     {

@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api/client'
 import { useCategoryMap, useRoots } from '../api/hooks'
 import type { Annotation, Entry, EntryList } from '../api/types'
-import { Treemap, type TreeNode } from '../components/charts'
+import type { TreeNode } from '../components/charts'
 import { EntryDrawer } from '../components/EntryDrawer'
 import { EntryTable, type SortKey } from '../components/EntryTable'
 import { PlanDialog } from '../components/PlanDialog'
@@ -12,6 +12,12 @@ import { AnnotationBadges, Empty, ErrorBox, Loading, PageTitle, SavedLater, Sect
 import { useScope } from '../hooks/useScope'
 import { useEntryPreview, useUrlEnum, useUrlOverlay, useUrlParams } from '../hooks/useUrlState'
 import { bytes, count, date, kindIcon } from '../lib/format'
+
+// The chart library is large: only the map view loads it.
+const Treemap = lazy(() => import('../components/charts').then((m) => ({ default: m.Treemap })))
+
+/** Children loaded at a time. */
+const PAGE = 1000
 
 interface Detail {
   entry: Entry
@@ -86,10 +92,14 @@ export default function Browse() {
   }, [view])
 
   const detail = useQuery({ queryKey: ['entry', id], queryFn: () => api<Detail>(`/entries/${id}`), enabled: !!id })
-  const children = useQuery({
+  const children = useInfiniteQuery({
     queryKey: ['children', id, sort, asc],
-    queryFn: () => api<EntryList>(`/entries/${id}/children`, { query: { sort, asc, limit: 5000 } }),
+    queryFn: ({ pageParam }) => api<EntryList>(`/entries/${id}/children`, { query: { sort, asc, offset: pageParam, limit: PAGE } }),
+    initialPageParam: 0,
+    getNextPageParam: (last, pages) => (pages.length * PAGE < last.total ? pages.length * PAGE : undefined),
     enabled: !!id,
+    // Another order of the same folder: the rows stay until the new order is there.
+    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === id ? prev : undefined),
   })
   const tree = useQuery({
     queryKey: ['tree', id],
@@ -139,7 +149,9 @@ export default function Browse() {
   const openPreview = preview.open
   const open = useCallback((e: Entry) => (e.isDir ? navigate(keep(e.id)) : openPreview(e.id)), [navigate, openPreview, keep])
   const openTree = useCallback((nid: number, isDir: boolean) => (isDir ? navigate(keep(nid)) : openPreview(nid)), [navigate, openPreview, keep])
-  const items = useMemo(() => children.data?.items ?? [], [children.data])
+  const items = useMemo(() => children.data?.pages.flatMap((p) => p.items) ?? [], [children.data])
+  const annotations = useMemo(() => Object.assign({}, ...(children.data?.pages.map((p) => p.annotations) ?? [])), [children.data])
+  const childCount = children.data?.pages[0]?.total ?? 0
   const selectedItems = items.filter((i) => selected.has(i.id))
 
   if (!id) {
@@ -238,7 +250,7 @@ export default function Browse() {
 
       {view === 'list' && diskSub ? null : view === 'map' ? (
         <div className="card p-2">
-          {tree.isLoading ? <Loading /> : tree.data ? <Treemap data={tree.data} categories={categories} onOpen={openTree} height={560} /> : null}
+          {tree.isLoading ? <Loading /> : tree.data ? <Suspense fallback={<Loading />}><Treemap data={tree.data} categories={categories} onOpen={openTree} height={560} /></Suspense> : null}
         </div>
       ) : children.isLoading ? (
         <Loading />
@@ -249,7 +261,7 @@ export default function Browse() {
       ) : (
         <EntryTable
           items={items}
-          annotations={children.data?.annotations}
+          annotations={annotations}
           total={e?.size}
           selected={selected}
           onToggle={(i) => setSelected((s) => toggle(s, i))}
@@ -259,7 +271,11 @@ export default function Browse() {
           asc={asc}
           onSort={onSort}
           footer={
-            children.data && children.data.total > items.length ? <span className="text-xs muted">Showing the {items.length} largest of {children.data.total} items.</span> : undefined
+            children.hasNextPage ? (
+              <button className="btn-secondary" onClick={() => children.fetchNextPage()} disabled={children.isFetchingNextPage}>
+                Load more ({count(items.length)} of {count(childCount)})
+              </button>
+            ) : undefined
           }
         />
       )}

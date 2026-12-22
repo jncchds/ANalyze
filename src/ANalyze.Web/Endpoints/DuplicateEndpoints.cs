@@ -1,6 +1,7 @@
 using ANalyze.Infrastructure.Data;
 using ANalyze.Infrastructure.Roots;
 using ANalyze.Web.Api;
+using ANalyze.Web.Infrastructure;
 
 namespace ANalyze.Web.Endpoints;
 
@@ -12,61 +13,43 @@ public static class DuplicateEndpoints
 
     public static void MapDuplicateEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/duplicates", (int? rootId, string? path, long? minSize, string? sort, string? q, int? offset, int? limit, DbSetup database, RootRegistry roots) =>
+        api.MapGet("/duplicates", async (int? rootId, string? path, long? minSize, string? sort, string? q, int? offset, int? limit, DbSetup database, RootRegistry roots, Caches caches) =>
         {
-            using var c = database.Open();
-            var (scope, args) = Sql.ScopeOf(rootId, path, "s");
-            var nameFilter = string.IsNullOrWhiteSpace(q) ? "" : $" AND s.Name {c.Like()} @q ESCAPE '\\'";
-            var allArgs = args.Concat([("@min", (object?)(minSize ?? 0)), ("@q", (object?)("%" + (q ?? "").Replace("%", "\\%").Replace("_", "\\_") + "%"))]).ToArray();
-
-            // Groups that have at least one copy inside the scope.
-            var groupsSql = $"""
-                SELECT FullHash, MAX(Size) AS size, COUNT(DISTINCT {Sql.Identity}) AS copies
-                FROM Entries
-                WHERE FullHash IN (SELECT DISTINCT s.FullHash FROM Entries s WHERE s.FullHash IS NOT NULL AND s.IsDir = FALSE AND s.Size >= @min {scope}{nameFilter})
-                  AND IsDir = FALSE AND IsSymlink = FALSE
-                GROUP BY FullHash HAVING COUNT(DISTINCT {Sql.Identity}) > 1
-                """;
-            var totals = Sql.Query(c, $"SELECT COUNT(*), COALESCE(SUM((copies - 1) * size), 0) FROM ({groupsSql}) g", r => (r.GetInt64(0), r.GetInt64(1)), allArgs).First();
-            var order = sort switch
+            // The groups are found once and kept for the unfiltered list; pages and orders come from memory.
+            var all = string.IsNullOrWhiteSpace(q) && string.IsNullOrWhiteSpace(path) && minSize is null or 0
+                ? await caches.GetAsync($"duplicates:{rootId}", () => Task.FromResult(FindGroups(database, rootId, null, 0, null)), fresh: true)
+                : FindGroups(database, rootId, path, minSize ?? 0, q);
+            var ordered = sort switch
             {
-                "size" => "size DESC",
-                "copies" => "copies DESC, size DESC",
-                _ => "(copies - 1) * size DESC",
+                "size" => all.OrderByDescending(g => g.Size).ThenBy(g => g.Hash),
+                "copies" => all.OrderByDescending(g => g.Copies).ThenByDescending(g => g.Size).ThenBy(g => g.Hash),
+                _ => all.OrderByDescending(g => (g.Copies - 1) * g.Size).ThenBy(g => g.Hash),
             };
-            var page = Sql.Query(c, $"SELECT * FROM ({groupsSql}) g ORDER BY {order} LIMIT {Math.Clamp(limit ?? 50, 1, 500)} OFFSET {Math.Max(0, offset ?? 0)}",
-                r => (Hash: r.GetString(0), Size: r.GetInt64(1), Copies: r.GetInt32(2)), allArgs);
+            var hashes = ordered.Skip(Math.Max(0, offset ?? 0)).Take(Math.Clamp(limit ?? 50, 1, 500)).Select(g => g.Hash.ToString("x32")).ToList();
 
-            var hashes = page.Select(p => p.Hash).ToList();
+            using var c = database.Open();
             var members = hashes.Count == 0 ? [] : Sql.Query(c, $"""
-                SELECT Id, RootId, RelPath, MTime, NLink, {Sql.Identity}, FullHash FROM Entries
+                SELECT Id, RootId, RelPath, MTime, NLink, {Sql.Identity}, FullHash, Size FROM Entries
                 WHERE FullHash IN ({string.Join(",", hashes.Select((_, i) => "@h" + i))}) AND IsDir = FALSE AND IsSymlink = FALSE
                 ORDER BY MTime
-                """, r => (Hash: r.GetString(6), M: new Member(r.GetInt64(0), r.GetInt32(1), roots.Get(r.GetInt32(1))?.Name ?? "?", r.GetString(2), r.GetInt64(3), r.GetInt32(4), r.GetString(5))),
+                """, r => (Hash: r.GetString(6), Size: r.GetInt64(7), M: new Member(r.GetInt64(0), r.GetInt32(1), roots.Get(r.GetInt32(1))?.Name ?? "?", r.GetString(2), r.GetInt64(3), r.GetInt32(4), r.GetString(5))),
                 hashes.Select((h, i) => ("@h" + i, (object?)h)).ToArray());
-            var byHash = members.GroupBy(m => m.Hash).ToDictionary(g => g.Key, g => g.Select(x => x.M).ToList());
-            var groups = page.Select(p => new Group(p.Hash, p.Size, p.Copies, (p.Copies - 1) * p.Size, byHash.GetValueOrDefault(p.Hash) ?? [])).ToList();
-            return new { groups, total = totals.Item1, wasted = totals.Item2 };
+            // The files are as of now: a group that lost its copies since the groups were found is left out.
+            var byHash = members.GroupBy(m => m.Hash).ToDictionary(g => g.Key);
+            var groups = hashes.Where(byHash.ContainsKey).Select(h =>
+            {
+                var g = byHash[h];
+                var (copies, size) = (g.Select(x => x.M.Identity).Distinct().Count(), g.Max(x => x.Size));
+                return new Group(h, size, copies, (copies - 1) * size, g.Select(x => x.M).ToList());
+            }).Where(g => g.Copies > 1).ToList();
+            return new { groups, total = (long)all.Length, wasted = all.Sum(g => (g.Copies - 1) * g.Size) };
         });
 
         // Pairs of folders that share many identical files: usually a copied backup or an extracted archive.
-        api.MapGet("/duplicates/folders", (int? limit, DbSetup database, RootRegistry roots) =>
+        api.MapGet("/duplicates/folders", async (int? limit, DbSetup database, RootRegistry roots, Caches caches) =>
         {
-            using var c = database.Open();
-            var rows = Sql.Query(c, $"""
-                SELECT a.ParentId, b.ParentId, COUNT(*) AS n, SUM(a.Size) AS bytes FROM Entries a
-                JOIN Entries b ON b.FullHash = a.FullHash AND b.ParentId > a.ParentId AND b.IsDir = FALSE
-                WHERE a.FullHash IS NOT NULL AND a.IsDir = FALSE AND a.Size > 0
-                  AND NOT (a.Inode <> 0 AND a.Inode = b.Inode AND a.Dev = b.Dev)
-                GROUP BY a.ParentId, b.ParentId ORDER BY bytes DESC LIMIT {Math.Clamp(limit ?? 30, 1, 200)}
-                """, r => (A: r.GetInt64(0), B: r.GetInt64(1), Files: r.GetInt64(2), Bytes: r.GetInt64(3)));
-            var ids = rows.SelectMany(r => new[] { r.A, r.B }).Distinct().ToList();
-            var info = ids.Count == 0 ? [] : Sql.Query(c, $"SELECT Id, RootId, RelPath, FileCount, TotalSize FROM Entries WHERE Id IN ({string.Join(",", ids)})",
-                r => (Id: r.GetInt64(0), RootId: r.GetInt32(1), RelPath: r.GetString(2), Files: r.GetInt64(3), Size: r.GetInt64(4))).ToDictionary(x => x.Id);
-            object Dir(long id) => info.TryGetValue(id, out var d)
-                ? new { id, d.RootId, root = roots.Get(d.RootId)?.Name, d.RelPath, d.Files, d.Size }
-                : new { id, RootId = 0, root = (string?)null, RelPath = "?", Files = 0L, Size = 0L };
-            return rows.Select(r => new { a = Dir(r.A), b = Dir(r.B), sharedFiles = r.Files, sharedBytes = r.Bytes });
+            var n = Math.Clamp(limit ?? 30, 1, 200);
+            return await caches.GetAsync($"duplicate-folders:{n}", () => Task.FromResult(SimilarFolders(database, roots, n)), fresh: true);
         });
 
         // Two folders compared file by file, by path below each (the comparison view of extracted archives): usually the parent folders of
@@ -93,6 +76,57 @@ public static class DuplicateEndpoints
                 r => new { id = r.GetInt64(0), rootId = r.GetInt32(1), root = roots.Get(r.GetInt32(1))?.Name, relPath = r.GetString(2), parentId = r.NullableLong(3) }, ("@h", hash));
             return Results.Ok(new { a = fa, b = fb, files, capped = capA || capB, copies });
         });
+    }
+
+    /// <summary>A set of identical files; the hash as a number, because there can be hundreds of thousands in memory.</summary>
+    private readonly record struct Found(UInt128 Hash, long Size, int Copies);
+
+    /// <summary>Every group with at least one copy in the scope.</summary>
+    private static Found[] FindGroups(DbSetup database, int? rootId, string? path, long minSize, string? name)
+    {
+        using var c = database.Open();
+        var (scope, args) = Sql.ScopeOf(rootId, path, "s");
+        var filter = scope;
+        if (!string.IsNullOrWhiteSpace(name))
+        {
+            filter += $" AND s.Name {c.Like()} @q ESCAPE '\\'";
+            args = [.. args, ("@q", "%" + name.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%")];
+        }
+
+        if (minSize > 0)
+        {
+            filter += " AND s.Size >= @min";
+            args = [.. args, ("@min", minSize)];
+        }
+
+        var inScope = filter.Length == 0 ? "" : $" AND FullHash IN (SELECT s.FullHash FROM Entries s{(string.IsNullOrWhiteSpace(path) ? c.NotIndexed() : "")} WHERE s.FullHash IS NOT NULL AND s.IsDir = FALSE{filter})";
+        // A name or a folder has few matches: start from those. Otherwise read the table once, front to back.
+        var (from, repeated) = !string.IsNullOrWhiteSpace(name) || !string.IsNullOrWhiteSpace(path) ? ("Entries", "FullHash IS NOT NULL")
+            : ("Entries" + c.NotIndexed(), $"FullHash IN ({Sql.RepeatedHashes})");
+        return [.. Sql.Query(c, $"""
+            SELECT FullHash, MAX(Size), COUNT(DISTINCT {Sql.Identity}) FROM {from}
+            WHERE {repeated}{inScope} AND IsDir = FALSE AND IsSymlink = FALSE
+            GROUP BY FullHash HAVING COUNT(DISTINCT {Sql.Identity}) > 1
+            """, r => new Found(UInt128.Parse(r.GetString(0), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture), r.GetInt64(1), r.GetInt32(2)), args)];
+    }
+
+    private static List<object> SimilarFolders(DbSetup database, RootRegistry roots, int limit)
+    {
+        using var c = database.Open();
+        var rows = Sql.Query(c, $"""
+            SELECT a.ParentId, b.ParentId, COUNT(*) AS n, SUM(a.Size) AS bytes FROM Entries a
+            JOIN Entries b ON b.FullHash = a.FullHash AND b.ParentId > a.ParentId AND b.IsDir = FALSE
+            WHERE a.FullHash IS NOT NULL AND a.IsDir = FALSE AND a.Size > 0
+              AND NOT (a.Inode <> 0 AND a.Inode = b.Inode AND a.Dev = b.Dev)
+            GROUP BY a.ParentId, b.ParentId ORDER BY bytes DESC LIMIT {limit}
+            """, r => (A: r.GetInt64(0), B: r.GetInt64(1), Files: r.GetInt64(2), Bytes: r.GetInt64(3)));
+        var ids = rows.SelectMany(r => new[] { r.A, r.B }).Distinct().ToList();
+        var info = ids.Count == 0 ? [] : Sql.Query(c, $"SELECT Id, RootId, RelPath, FileCount, TotalSize FROM Entries WHERE Id IN ({string.Join(",", ids)})",
+            r => (Id: r.GetInt64(0), RootId: r.GetInt32(1), RelPath: r.GetString(2), Files: r.GetInt64(3), Size: r.GetInt64(4))).ToDictionary(x => x.Id);
+        object Dir(long id) => info.TryGetValue(id, out var d)
+            ? new { id, d.RootId, root = roots.Get(d.RootId)?.Name, d.RelPath, d.Files, d.Size }
+            : new { id, RootId = 0, root = (string?)null, RelPath = "?", Files = 0L, Size = 0L };
+        return [.. rows.Select(r => new { a = Dir(r.A), b = Dir(r.B), sharedFiles = r.Files, sharedBytes = r.Bytes })];
     }
 
     /// <summary>A folder of a comparison: <see cref="ParentId"/> for going one level up, <see cref="Files"/> and <see cref="Size"/> of its whole subtree.</summary>

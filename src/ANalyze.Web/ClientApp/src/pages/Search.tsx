@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useInfiniteQuery } from '@tanstack/react-query'
+import { keepPreviousData, useInfiniteQuery } from '@tanstack/react-query'
 import { api } from '../api/client'
 import { useCategories, useRoots } from '../api/hooks'
 import type { Entry, EntryList, FileKind, SearchFilter } from '../api/types'
@@ -54,9 +54,12 @@ export default function Search() {
 
   const results = useInfiniteQuery({
     queryKey: ['search', effective],
-    queryFn: ({ pageParam }) => api<EntryList>('/search', { query: { ...(effective as Record<string, string | number | boolean | undefined>), offset: pageParam, limit: PAGE } }),
-    initialPageParam: 0,
-    getNextPageParam: (last, pages) => (pages.length * PAGE < last.total ? pages.length * PAGE : undefined),
+    queryFn: ({ pageParam }) => api<EntryList>('/search', { query: { ...(effective as Record<string, string | number | boolean | undefined>), ...pageParam, limit: PAGE } }),
+    initialPageParam: { offset: 0 } as { offset: number; knownTotal?: number },
+    // The first page's total goes along, so the server does not count the matches again for every page.
+    getNextPageParam: (last, pages) => (pages.length * PAGE < last.total ? { offset: pages.length * PAGE, knownTotal: last.total } : undefined),
+    // The last results stay (dimmed) while a changed filter or sort loads.
+    placeholderData: keepPreviousData,
   })
   const items = useMemo(() => results.data?.pages.flatMap((p) => p.items) ?? [], [results.data])
   const annotations = useMemo(() => Object.assign({}, ...(results.data?.pages.map((p) => p.annotations) ?? [])), [results.data])
@@ -72,7 +75,7 @@ export default function Search() {
         subtitle={first ? `${count(first.total)} ${filter.dirs || filter.emptyDirs ? 'folders' : 'files'} · ${bytes(first.totalSize)}` : undefined}
         actions={
           first && first.total > 0 ? (
-            <button className="btn-primary" onClick={() => planOverlay.open('all')}>
+            <button className="btn-primary" onClick={() => planOverlay.open('all')} disabled={results.isPlaceholderData}>
               Clean up all {count(first.total)}…
             </button>
           ) : undefined
@@ -193,6 +196,7 @@ export default function Search() {
       ) : items.length === 0 ? (
         <Empty>No matches.</Empty>
       ) : (
+        <div className={results.isPlaceholderData ? 'pointer-events-none opacity-60' : undefined} aria-busy={results.isPlaceholderData}>
         <EntryTable
           items={items}
           annotations={annotations}
@@ -213,6 +217,7 @@ export default function Search() {
             ) : undefined
           }
         />
+        </div>
       )}
 
       <EntryDrawer preview={preview} list={items.filter((i) => !i.isDir).map((i) => i.id)} />

@@ -314,7 +314,8 @@ export interface Insight {
 }
 
 export interface Summary {
-  reclaimable: {
+  /** Missing while it is being calculated for the first time. */
+  reclaimable?: {
     duplicates: { bytes: number; groups: number }
     categories: { id: number; name: string; color: string; files: number; bytes: number }[]
   }

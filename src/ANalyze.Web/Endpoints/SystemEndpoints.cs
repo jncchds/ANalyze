@@ -167,7 +167,8 @@ public static class SystemEndpoints
         // Everything the sidebar needs in one call.
         api.MapGet("/summary", async (DbSetup database, AnalyzeDbContext db, SettingsStore settings, TrashService trash, Caches caches, CancellationToken ct) =>
         {
-            var reclaim = await caches.GetAsync("summary.reclaimable", () => Task.FromResult(ComputeReclaimable(database)));
+            // Null until it is known for the first time: the rest of the sidebar does not wait for it.
+            var reclaim = await caches.JsonAsync("summary.reclaimable", () => Task.FromResult(ComputeReclaimable(database)), TimeSpan.FromMilliseconds(300));
             var drafts = await db.ActionPlans.CountAsync(p => p.Status == PlanStatus.Draft, ct);
             var bins = await trash.ListAsync(ct);
             var pinnedIds = settings.Current.PinnedFolders;
@@ -223,14 +224,14 @@ public static class SystemEndpoints
         var dup = Sql.Query(c, $"""
             SELECT COALESCE(SUM(w), 0), COUNT(*) FROM (
                 SELECT (COUNT(DISTINCT {Sql.Identity}) - 1) * MAX(Size) AS w FROM Entries{c.NotIndexed()}
-                WHERE FullHash IS NOT NULL AND IsDir = FALSE AND IsSymlink = FALSE
+                WHERE FullHash IN ({Sql.RepeatedHashes}) AND IsDir = FALSE AND IsSymlink = FALSE
                 GROUP BY FullHash HAVING COUNT(DISTINCT {Sql.Identity}) > 1) g
             """, r => new { bytes = r.GetInt64(0), groups = r.GetInt64(1) }).First();
         var cats = Sql.Query(c, $"""
-            SELECT c.Id, c.Name, c.Color, COUNT(e.Id), COALESCE(SUM(e.Size), 0) FROM Categories c
-            LEFT JOIN Entries e ON e.CategoryId = c.Id AND e.IsDir = FALSE
+            SELECT c.Id, c.Name, c.Color, COALESCE(x.n, 0), COALESCE(x.bytes, 0) FROM Categories c
+            LEFT JOIN (SELECT e.CategoryId AS cat, COUNT(*) AS n, SUM(e.Size) AS bytes FROM {Sql.FullScan(c)}
+                WHERE e.IsDir = FALSE AND e.CategoryId IS NOT NULL GROUP BY e.CategoryId) x ON x.cat = c.Id
             WHERE c.Name IN ({string.Join(",", Reclaimable.Select((_, i) => "@c" + i))})
-            GROUP BY c.Id, c.Name, c.Color
             """, r => new { id = r.GetInt32(0), name = r.GetString(1), color = r.GetString(2), files = r.GetInt64(3), bytes = r.GetInt64(4) },
             Reclaimable.Select((n, i) => ("@c" + i, (object?)n)).ToArray());
         return new { duplicates = dup, categories = cats.OrderByDescending(x => x.bytes).ToList() };

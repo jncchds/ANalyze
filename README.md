@@ -135,7 +135,7 @@ For development: `npm run server` once (publishes the server into `desktop/serve
 | `ANalyze__ReadOnly` | `false` | Analysis only; no actions even on writable mounts. |
 | `ANalyze__Password` | — | Protects the UI and API. **Set it** if the port is reachable by others. |
 | `ANalyze__ApiToken` | — | Token for scripts: `Authorization: Bearer <token>`. |
-| `ANalyze__DataDir` | `/data` | Database (`analyze.db`, SQLite), thumbnails, logs, encryption keys. Keep it on a volume (also with PostgreSQL: the keys decrypt saved secrets). |
+| `ANalyze__DataDir` | `/data` | Database (`analyze.db`, SQLite), thumbnails, last summaries (`cache`), logs, encryption keys. Keep it on a volume (also with PostgreSQL: the keys decrypt saved secrets). |
 | `ANalyze__Database__Provider` | `sqlite` | `sqlite` or `postgres` (see [PostgreSQL](#postgresql)). |
 | `ANalyze__Database__ConnectionString` | — | PostgreSQL: required, e.g. `Host=db;Database=analyze;Username=analyze;Password=…`. SQLite: optional, overrides the file in the data folder. |
 | `ANalyze__Database__ImportFrom` | — | PostgreSQL: a SQLite `analyze.db` to copy over at startup while the PostgreSQL database has never been scanned. |

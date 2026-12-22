@@ -36,6 +36,10 @@ internal sealed class DuplicateFinder(DbConnection read, DbConnection write, Sca
         public required string Identity;
         public long? Quick;
         public string? Full;
+
+        /// <summary>What the index holds, to write only what changed.</summary>
+        public long? StoredQuick;
+        public string? StoredFull;
         public bool Failed;
     }
 
@@ -49,13 +53,16 @@ internal sealed class DuplicateFinder(DbConnection read, DbConnection write, Sca
         ctx.Log.LogInformation("Finding duplicates: looking for files that share their size with another file");
         var clock = System.Diagnostics.Stopwatch.StartNew();
 
-        // The candidate sizes are found once and reused by the count and the file list below.
+        // The candidate sizes are found once and reused by the count and the file list below. Sizes whose files all have a full
+        // hash need nothing more: left in, every scan would read (and used to rewrite) the row of every duplicate again.
         using (var c = read.CreateCommand())
         {
             c.CommandText = $"""
                 CREATE TEMP TABLE IF NOT EXISTS DupSizes (Size {read.IdKey()});
                 DELETE FROM DupSizes;
                 INSERT INTO DupSizes {CandidateSizesSql};
+                DELETE FROM DupSizes WHERE Size NOT IN (SELECT Size FROM Entries{read.IndexedBy(AnalyzeDbContext.UnhashedIndex)}
+                    WHERE IsDir = {read.Bool(false)} AND IsSymlink = {read.Bool(false)} AND FullHash IS NULL);
                 """;
             c.Parameters.AddWithValue("@min", minSize);
             c.ExecuteNonQuery();
@@ -102,6 +109,7 @@ internal sealed class DuplicateFinder(DbConnection read, DbConnection write, Sca
                     Full = r.IsDBNull(6) ? null : r.GetString(6),
                     MTime = r.GetInt64(7),
                 };
+                (row.StoredQuick, row.StoredFull) = (row.Quick, row.Full);
                 if (group is null || group[0].Size != row.Size)
                 {
                     if (group is not null)
@@ -161,8 +169,10 @@ internal sealed class DuplicateFinder(DbConnection read, DbConnection write, Sca
 
     private async Task ProcessAsync(List<List<Row>> groups)
     {
-        // One representative per identity (hard links share content).
-        var reps = groups.Select(g => g.GroupBy(r => r.Identity).Select(x => x.First()).ToList()).Where(g => g.Count > 1).ToList();
+        // One representative per identity (hard links share content), preferably one that is hashed already.
+        static Row Representative(IEnumerable<Row> links) => links.OrderBy(r => r.Full is null).ThenBy(r => r.Quick is null).First();
+        var chosen = groups.Select(g => g.GroupBy(r => r.Identity).ToDictionary(x => x.Key, Representative)).ToList();
+        var reps = chosen.Select(g => g.Values.ToList()).Where(g => g.Count > 1).ToList();
 
         // Stage 1: small files get a full hash directly; large ones a quick hash.
         var stage1 = reps.SelectMany(g => g).Where(r => r.Size <= Hashing.SmallFile ? r.Full is null : r.Quick is null).ToList();
@@ -192,13 +202,12 @@ internal sealed class DuplicateFinder(DbConnection read, DbConnection write, Sca
         upd.Parameters.AddWithValue("@size", null);
         upd.Parameters.AddWithValue("@mtime", null);
         var stored = new List<long>();
-        foreach (var g in groups)
+        foreach (var (g, byIdentity) in groups.Zip(chosen))
         {
-            var byIdentity = g.GroupBy(r => r.Identity).ToDictionary(x => x.Key, x => x.First());
             foreach (var row in g)
             {
                 var rep = byIdentity[row.Identity];
-                if (rep.Failed || (rep.Quick is null && rep.Full is null))
+                if (rep.Failed || (rep.Quick is null && rep.Full is null) || (rep.Quick == row.StoredQuick && rep.Full == row.StoredFull))
                 {
                     continue;
                 }
@@ -208,7 +217,7 @@ internal sealed class DuplicateFinder(DbConnection read, DbConnection write, Sca
                 upd.Parameters["@id"].Value = row.Id;
                 upd.Parameters["@size"].Value = row.Size;
                 upd.Parameters["@mtime"].Value = row.MTime;
-                if (upd.ExecuteNonQuery() > 0 && rep.Full is not null)
+                if (upd.ExecuteNonQuery() > 0 && rep.Full is not null && rep.Full != row.StoredFull)
                 {
                     stored.Add(row.Id);
                 }

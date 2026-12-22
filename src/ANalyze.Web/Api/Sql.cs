@@ -68,5 +68,8 @@ public static class Sql
     /// </summary>
     public static string FullScan(DbConnection c) => "Entries e" + c.NotIndexed();
 
+    /// <summary>Hashes more than one row has, read from the FullHash index alone: only those rows are worth grouping by identity.</summary>
+    public const string RepeatedHashes = "SELECT FullHash FROM Entries WHERE FullHash IS NOT NULL GROUP BY FullHash HAVING COUNT(*) > 1";
+
     public const string Identity = "CASE WHEN Inode = 0 THEN 'i' || Id ELSE Dev || ':' || Inode END";
 }

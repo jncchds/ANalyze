@@ -70,6 +70,7 @@ public static class EntryMaintenance
     /// </summary>
     public static void UpdateContent(DbConnection conn, long entryId, ANalyze.Infrastructure.FileStat st, long quickHash, string? fullHash)
     {
+        CategoryMarks.Clear(conn); // size and age rules may see the file differently now
         using (var u = conn.CreateCommand())
         {
             u.CommandText = """
@@ -103,6 +104,7 @@ public static class EntryMaintenance
     /// <summary>Refreshes inode/link data of a file after it was replaced by a hard link.</summary>
     public static void UpdateIdentity(DbConnection conn, long entryId, long inode, long dev, int nlink, long mtime)
     {
+        CategoryMarks.Clear(conn); // size and age rules may see the file differently now
         using var u = conn.CreateCommand();
         u.CommandText = "UPDATE Entries SET Inode = @i, Dev = @d, NLink = @n, MTime = @m WHERE Id = @id";
         u.Parameters.AddWithValue("@i", inode);

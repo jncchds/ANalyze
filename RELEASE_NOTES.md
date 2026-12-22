@@ -1,5 +1,17 @@
 # Release Notes
 
+## v0.1.16 — 2026-12-22
+
+- feat: search is much faster on large indexes: the first page comes straight from the size or date index or from one read of the table, "Load more" no longer counts all matches again, and the last results stay on screen while a changed filter or sort loads
+- feat: Duplicates and "Similar folders" are kept in memory between visits, so other pages and orders open at once; Insights are counted in one pass over the index instead of about twenty
+- feat: the sidebar no longer waits for the reclaimable space after a restart ("Calculating…" meanwhile), and Overview, Insights and reclaimable space start with their last values
+- fix: a scan no longer stores the hashes of every duplicate again (and has the backup comparison check them again) when nothing changed; only sizes with a file not hashed yet are looked at
+- feat: scans apply the rules only to new and changed files (and those that reach the age of a "modified days" rule); all files are done again when the rules change
+- fix: while a scan runs the page no longer reads the open folder, hex view, metadata or archive from the disk again every 10 seconds; only folders and their sizes are refreshed, and nothing in a hidden tab
+- feat: folder lists load 1,000 items at a time and keep the rows while another order loads; the chart library is only loaded for the map view, so the Overview opens faster
+- fix: thumbnails made before are shown without touching the original file, so its disk can stay asleep
+- fix: the log no longer gets four lines for every web request (`Serilog__MinimumLevel__Override__Microsoft.AspNetCore=Information` brings them back)
+
 ## v0.1.15 — 2026-11-23
 
 - feat: emptying a plan's trash runs in the background and shows its progress like applying a plan: the file being deleted, space freed of the bin's size and files deleted, with Stop — on the plan's page (new "Empty trash" button), in Actions → Trash (each bin, "Waiting…" while queued) and in the sidebar's Activity; apply, undo and delete wait while a plan's trash is being emptied

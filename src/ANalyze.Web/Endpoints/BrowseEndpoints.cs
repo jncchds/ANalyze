@@ -25,7 +25,9 @@ public static class BrowseEndpoints
     {
         // Totals and breakdowns for everything, one root, or one folder.
         api.MapGet("/overview", async (int? rootId, string? path, DbSetup database, Caches caches) =>
-            await caches.GetAsync($"overview:{rootId}:{path}", () => Task.FromResult(Overview(database, rootId, path))));
+            string.IsNullOrEmpty(path)
+                ? await caches.JsonAsync($"overview:{rootId}", () => Task.FromResult(Overview(database, rootId, null)))
+                : await caches.GetAsync($"overview:{rootId}:{path}", () => Task.FromResult(Overview(database, rootId, path))));
 
         api.MapGet("/entries/{id:long}", async (long id, AnalyzeDbContext db, RootRegistry roots, CancellationToken ct) =>
         {
@@ -89,7 +91,8 @@ public static class BrowseEndpoints
                 "kind" => desc ? q.OrderByDescending(e => e.Kind).ThenByDescending(e => e.TotalSize) : q.OrderBy(e => e.Kind).ThenByDescending(e => e.TotalSize),
                 _ => desc ? q.OrderByDescending(e => e.TotalSize) : q.OrderBy(e => e.TotalSize),
             };
-            var items = await q.Skip(Math.Max(0, offset ?? 0)).Take(Math.Clamp(limit ?? 500, 1, 5000)).ToListAsync(ct);
+            // The id last: pages of equal sizes or dates must not overlap.
+            var items = await ((IOrderedQueryable<Entry>)q).ThenBy(e => e.Id).Skip(Math.Max(0, offset ?? 0)).Take(Math.Clamp(limit ?? 500, 1, 5000)).ToListAsync(ct);
             var ids = items.Select(i => i.Id).ToList();
             var notes = await AnnotationsFor(db, ids, ct);
             return new { items = items.Select(EntryDto.From).ToList(), total, annotations = notes };
@@ -260,18 +263,14 @@ public static class BrowseEndpoints
 
         api.MapGet("/search", async ([AsParameters] SearchQuery query, AnalyzeDbContext db, CancellationToken ct) =>
         {
-            var q = query.Filter.Apply(db.Entries.AsNoTracking(), db.ArchiveExtractions.AsNoTracking());
-            var (total, totalSize) = await CountAsync(q, query.Filter, ct);
-            var items = await query.Filter.Order(q).Skip(Math.Max(0, query.Offset ?? 0)).Take(Math.Clamp(query.Limit ?? 100, 1, 1000)).ToListAsync(ct);
+            var (items, total, totalSize) = await FindAsync(db, query.Filter, query.Offset, query.Limit, query.KnownTotal, ct);
             return new { items = items.Select(EntryDto.From).ToList(), total, totalSize, annotations = await AnnotationsFor(db, items.Select(i => i.Id).ToList(), ct) };
         });
 
         api.MapPost("/search", async (SearchFilter filter, int? offset, int? limit, AnalyzeDbContext db, CancellationToken ct) =>
         {
-            var q = filter.Apply(db.Entries.AsNoTracking(), db.ArchiveExtractions.AsNoTracking());
-            var (total, totalSize) = await CountAsync(q, filter, ct);
-            var items = await filter.Order(q).Skip(Math.Max(0, offset ?? 0)).Take(Math.Clamp(limit ?? 100, 1, 1000)).ToListAsync(ct);
-            return new Page<EntryDto>(items.Select(EntryDto.From).ToList(), total, totalSize);
+            var (items, total, totalSize) = await FindAsync(db, filter, offset, limit, null, ct);
+            return new Page<EntryDto>(items.Select(EntryDto.From).ToList(), total, totalSize ?? 0);
         });
     }
 
@@ -304,6 +303,9 @@ public static class BrowseEndpoints
         public int? Offset { get; init; }
         public int? Limit { get; init; }
 
+        /// <summary>The total the first page returned: further pages are then not counted again (no <c>totalSize</c>).</summary>
+        public long? KnownTotal { get; init; }
+
         public SearchFilter Filter => new()
         {
             Q = Q, RootId = RootId, Path = Path, CategoryId = CategoryId, Uncategorized = Uncategorized, Kind = Enum.TryParse<FileKind>(Kind, ignoreCase: true, out var k) ? k : null, Ext = Ext, Tag = Tag,
@@ -327,6 +329,38 @@ public static class BrowseEndpoints
     }
 
     public sealed record AnnotationDto(long EntryId, string Source, string Kind, string Label, string? Detail, string? State, string? Url);
+
+    /// <summary>
+    /// One page of matches with the total. How the table is read matters more than anything else here (SQLite): most filters need
+    /// every row, which is a sequential read; walking an index for them fetches each row from somewhere else on the disk. Only with
+    /// enough matches does the index in sort order find a page after a few rows (see <see cref="SearchFilter.PageFromIndex"/>).
+    /// </summary>
+    private static async Task<(List<Entry> Items, long Total, long? TotalSize)> FindAsync(AnalyzeDbContext db, SearchFilter filter, int? offset, int? limit, long? knownTotal, CancellationToken ct)
+    {
+        var all = db.Entries.AsNoTracking();
+        var extractions = db.ArchiveExtractions.AsNoTracking();
+        var scan = filter.NeedsScan && db.Database.IsSqlite() ? db.Entries.FromSqlRaw("SELECT * FROM Entries NOT INDEXED").AsNoTracking() : all;
+        var (skip, take) = (Math.Max(0, offset ?? 0), Math.Clamp(limit ?? 100, 1, 1000));
+        long total;
+        long? size = null;
+        if (knownTotal is { } known)
+        {
+            total = known;
+        }
+        else
+        {
+            (total, size) = await CountAsync(filter.Apply(scan, extractions, all), filter, ct);
+        }
+
+        if (total <= skip)
+        {
+            return ([], total, size);
+        }
+
+        var sorted = filter.PageFromIndex(total, skip + take);
+        var items = await filter.Order(filter.Apply(sorted ? all : scan, extractions, all), sorted).Skip(skip).Take(take).ToListAsync(ct);
+        return (items, total, size);
+    }
 
     private static async Task<(long Count, long Size)> CountAsync(IQueryable<Entry> q, SearchFilter f, CancellationToken ct)
     {

@@ -22,10 +22,15 @@ public sealed record ProcessRequest(Scope Scope, bool Full, bool SkipHashing, bo
     /// <summary>Re-apply the rules in scope (off for the pass that resumes unfinished work at startup).</summary>
     public bool Categorize { get; init; } = true;
 
+    /// <summary>The files the walk added or changed, per root (roots where it changed none are left out).</summary>
+    public IReadOnlyDictionary<int, TouchedFiles> Touched { get; init; } = new Dictionary<int, TouchedFiles>();
+
     public static ProcessRequest Merge(ProcessRequest a, ProcessRequest b) => new(
         MergeScope(a.Scope, b.Scope), a.Full || b.Full, a.SkipHashing && b.SkipHashing, a.Changed || b.Changed, b.ScanId ?? a.ScanId)
     {
         Categorize = a.Categorize || b.Categorize,
+        Touched = a.Touched.Keys.Union(b.Touched.Keys).ToDictionary(k => k, k =>
+            !a.Touched.TryGetValue(k, out var x) ? b.Touched[k] : !b.Touched.TryGetValue(k, out var y) ? x : TouchedFiles.Merge(x, y)),
     };
 
     /// <summary>The smallest scope that covers both.</summary>
@@ -307,8 +312,8 @@ public sealed class ScanProcessor(
         {
             ctx.StartPhase("categorizing");
             var engine = await categorizer.LoadEngineAsync(ctx.Ct);
-            log.LogInformation("Categorizing: applying {Rules} rules to the files in scope", engine.Count);
-            ctx.Categorized = Categorizer.Run(conn, engine, req.Scope, (n, total) =>
+            log.LogInformation("Categorizing: applying {Rules} rules to the files in scope that are new or changed (all of them when the rules changed)", engine.Count);
+            ctx.Categorized = Categorizer.RunIncremental(conn, engine, req.Scope, req.Touched, (n, total) =>
             {
                 ctx.Done = n;
                 ctx.Total = total;

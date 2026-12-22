@@ -71,6 +71,8 @@ public static class RuleEndpoints
             await db.Entries.Where(e => e.CategoryId == id).ExecuteUpdateAsync(u => u.SetProperty(e => e.CategoryId, (int?)null).SetProperty(e => e.CategorySource, CategorySource.None), ct);
             await db.Rules.Where(r => r.CategoryId == id).ExecuteUpdateAsync(u => u.SetProperty(r => r.CategoryId, (int?)null), ct);
             await db.Categories.Where(c => c.Id == id).ExecuteDeleteAsync(ct);
+            // Its files have no category now: the next scan looks at every file again (CategoryMarks).
+            await db.Settings.Where(s => s.Key.StartsWith("categorized:")).ExecuteDeleteAsync(ct);
             return Results.NoContent();
         });
 

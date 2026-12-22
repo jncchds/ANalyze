@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { api } from '../api/client'
 import { useCategoryMap, useRoots, useSummary } from '../api/hooks'
 import type { FileKind } from '../api/types'
-import { BarList } from '../components/charts'
+import { BarList } from '../components/bars'
 import { EntryDrawer } from '../components/EntryDrawer'
 import { Empty, ErrorBox, Loading, PageTitle, Section, Stat } from '../components/ui'
 import { useScope } from '../hooks/useScope'
@@ -35,7 +35,8 @@ export default function Overview() {
   const d = q.data!
   const root = roots.data?.find((r) => r.id === rootId)
   const neverScanned = (roots.data ?? []).every((r) => !r.lastScanAt)
-  const reclaim = (summary.data?.reclaimable.duplicates.bytes ?? 0) + (summary.data?.reclaimable.categories.reduce((s, c) => s + c.bytes, 0) ?? 0)
+  const r = summary.data?.reclaimable
+  const reclaim = r && r.duplicates.bytes + r.categories.reduce((s, c) => s + c.bytes, 0)
   const search = (params: Record<string, string | number>) =>
     navigate(`/search?${new URLSearchParams(Object.entries({ ...params, ...(rootId ? { rootId } : {}) }).map(([k, v]) => [k, String(v)]))}`)
 
@@ -59,7 +60,7 @@ export default function Overview() {
       <div className="mb-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Stat label="Used by files" value={bytes(d.totals.size)} hint={d.totals.alloc !== d.totals.size ? `${bytes(d.totals.alloc)} allocated on disk` : undefined} />
         <Stat label="Files" value={count(d.totals.files)} hint={`${count(d.totals.dirs)} folders`} />
-        <Stat label="Reclaimable" value={bytes(reclaim)} tone="amber" hint={<Link to="/insights" className="link">See insights →</Link>} />
+        <Stat label="Reclaimable" value={reclaim === undefined ? '…' : bytes(reclaim)} tone="amber" hint={<Link to="/insights" className="link">See insights →</Link>} />
         <Stat
           label="Free space"
           value={root?.diskFree !== undefined ? bytes(root.diskFree) : bytes(roots.data?.[0]?.diskFree)}

@@ -121,6 +121,7 @@ public sealed class ScanService(
             log.LogWarning("Root {Path} is not mounted (or not readable); it is skipped", missing.Path);
         }
 
+        var touched = new Dictionary<int, TouchedFiles>();
         var phaseClock = System.Diagnostics.Stopwatch.StartNew();
         var status = ScanStatus.Completed;
         string? message = null;
@@ -129,7 +130,10 @@ public sealed class ScanService(
             using var conn = database.Open();
             foreach (var root in targets)
             {
-                WalkRoot(conn, ctx, root, req.SubPath, s);
+                if (WalkRoot(conn, ctx, root, req.SubPath, s) is { } files)
+                {
+                    touched[root.Id] = files;
+                }
             }
 
             log.LogInformation("Walk finished in {Time}: {Files} files in {Dirs} folders ({Size}); {Added} new, {Changed} changed, {Removed} removed, {Errors} errors",
@@ -217,7 +221,7 @@ public sealed class ScanService(
         }
 
         var scope = targets.Count == 1 ? new Scope(targets[0].Id, req.SubPath) : Scope.Everything;
-        return (run.Id, new ProcessRequest(scope, full, req.SkipHashing, ctx.Added + ctx.Changed + ctx.Removed > 0, run.Id));
+        return (run.Id, new ProcessRequest(scope, full, req.SkipHashing, ctx.Added + ctx.Changed + ctx.Removed > 0, run.Id) { Touched = touched });
     }
 
     /// <summary>Prunes ignored entries or checks extractions: no walk, no scan history row, no "scan completed" event.</summary>
@@ -265,13 +269,13 @@ public sealed class ScanService(
         ctx.Report(state, message, force: true);
     }
 
-    private void WalkRoot(DbConnection conn, ScanContext ctx, Root root, string? subPath, AppSettings s)
+    private static TouchedFiles? WalkRoot(DbConnection conn, ScanContext ctx, Root root, string? subPath, AppSettings s)
     {
         var rootStat = Native.LStat(root.Path);
         if (!rootStat.Exists)
         {
             ctx.Log.LogWarning("Root {Path} does not exist; skipped", root.Path);
-            return;
+            return null;
         }
 
         ctx.Log.LogInformation("Walking {Path}{Sub}: listing every folder and comparing it with the index", root.Path, string.IsNullOrEmpty(subPath) ? "" : "/" + subPath.Trim('/'));
@@ -334,6 +338,8 @@ public sealed class ScanService(
             ctx.Log.LogWarning("{Root}: {Count} folders could not be read: {Paths}", root.Path,
                 walker.Unreadable.Count, string.Join(", ", walker.Unreadable.Take(20)) + (walker.Unreadable.Count > 20 ? ", …" : ""));
         }
+
+        return walker.Touched;
     }
 
     /// <summary>Recomputes every folder's totals of a root from its children, deepest folders first.</summary>

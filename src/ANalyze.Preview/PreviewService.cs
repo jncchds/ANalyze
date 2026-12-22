@@ -27,22 +27,28 @@ public sealed class PreviewService(string thumbsDir, ILogger<PreviewService> log
     public static readonly string? FfmpegPath = FindTool("ffmpeg");
     public static readonly string? FfprobePath = FindTool("ffprobe");
 
+    private string CacheFile(long entryId, long mtime, int size) =>
+        Path.Combine(thumbsDir, $"{entryId % 256:x2}", $"{entryId}-{mtime}-{Math.Clamp(size, 64, 1024)}.webp");
+
+    /// <summary>True when the thumbnail was made before, or is known to be impossible (<paramref name="file"/> null). Does not touch the original.</summary>
+    public bool TryCached(long entryId, long mtime, int size, out string? file)
+    {
+        var cache = CacheFile(entryId, mtime, size);
+        file = File.Exists(cache) ? cache : null;
+        return file is not null || File.Exists(cache + ".fail");
+    }
+
     /// <summary>Returns a cached WebP thumbnail, generating it if needed; null when the file cannot be thumbnailed.</summary>
     public async Task<string?> ThumbnailAsync(long entryId, long mtime, string path, FileKind kind, int size, CancellationToken ct)
     {
-        size = Math.Clamp(size, 64, 1024);
-        Directory.CreateDirectory(thumbsDir);
-        var cache = Path.Combine(thumbsDir, $"{entryId % 256:x2}", $"{entryId}-{mtime}-{size}.webp");
-        var failMarker = cache + ".fail";
-        if (File.Exists(cache))
+        if (TryCached(entryId, mtime, size, out var known))
         {
-            return cache;
+            return known;
         }
 
-        if (File.Exists(failMarker))
-        {
-            return null;
-        }
+        size = Math.Clamp(size, 64, 1024);
+        var cache = CacheFile(entryId, mtime, size);
+        var failMarker = cache + ".fail";
 
         Directory.CreateDirectory(Path.GetDirectoryName(cache)!);
         await ThumbGate.WaitAsync(ct);

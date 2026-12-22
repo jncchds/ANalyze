@@ -77,6 +77,9 @@ Directory.CreateDirectory(analyze.DataDir);
 Directory.CreateDirectory(analyze.ThumbsDir);
 
 builder.Host.UseSerilog((ctx, sp, lc) => lc
+    // Four lines per request and per call to an integration otherwise; Serilog__MinimumLevel__Override__… brings them back.
+    .MinimumLevel.Override("Microsoft.AspNetCore", Serilog.Events.LogEventLevel.Warning)
+    .MinimumLevel.Override("System.Net.Http.HttpClient", Serilog.Events.LogEventLevel.Warning)
     .ReadFrom.Configuration(ctx.Configuration)
     .Enrich.FromLogContext()
     .WriteTo.Console()

@@ -1,3 +1,4 @@
+import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from './client'
 import { desktop } from '../lib/desktop'
@@ -41,7 +42,14 @@ export const useReleaseNotes = () => useQuery({ queryKey: ['release-notes'], que
 
 export const useRoots = () => useQuery({ queryKey: ['roots'], queryFn: () => api<Root[]>('/roots') })
 
-export const useSummary = () => useQuery({ queryKey: ['summary'], queryFn: () => api<Summary>('/summary'), staleTime: 15_000 })
+export const useSummary = () =>
+  useQuery({
+    queryKey: ['summary'],
+    queryFn: () => api<Summary>('/summary'),
+    staleTime: 15_000,
+    // Reclaimable space comes later on the first run; the server also says when ("refreshed").
+    refetchInterval: (q) => (q.state.data && !q.state.data.reclaimable ? 5000 : false),
+  })
 
 export const useCategories = () => useQuery({ queryKey: ['categories'], queryFn: () => api<Category[]>('/categories'), staleTime: 60_000 })
 
@@ -54,7 +62,5 @@ export const useIntegrations = () => useQuery({ queryKey: ['integrations'], quer
 /** Category lookup by id with a neutral fallback. */
 export function useCategoryMap() {
   const { data } = useCategories()
-  const map = new Map<number, Category>()
-  for (const c of data ?? []) map.set(c.id, c)
-  return map
+  return useMemo(() => new Map((data ?? []).map((c) => [c.id, c])), [data])
 }

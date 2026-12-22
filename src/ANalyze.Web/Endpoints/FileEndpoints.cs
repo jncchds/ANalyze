@@ -40,8 +40,20 @@ public static class FileEndpoints
         g.MapDelete("/corrupt", async (long id, AnalyzeDbContext db, CancellationToken ct) =>
             await db.Entries.Where(e => e.Id == id).ExecuteUpdateAsync(u => u.SetProperty(e => e.CorruptAt, (long?)null), ct) > 0 ? Results.NoContent() : Results.NotFound());
 
-        g.MapGet("/thumb",async (long id, int? size, AnalyzeDbContext db, RootRegistry roots, PreviewService preview, HttpContext http, CancellationToken ct) =>
+        g.MapGet("/thumb", async (long id, int? size, AnalyzeDbContext db, RootRegistry roots, PreviewService preview, HttpContext http, CancellationToken ct) =>
         {
+            // One made before (or known to fail) is answered without touching the file, whose disk may be asleep.
+            var known = await db.Entries.AsNoTracking().Where(x => x.Id == id && !x.IsDir).Select(x => new { x.MTime, x.RootId }).FirstOrDefaultAsync(ct);
+            if (known is null || roots.Get(known.RootId) is null)
+            {
+                return Results.NotFound();
+            }
+
+            if (preview.TryCached(id, known.MTime, size ?? 320, out var cached))
+            {
+                return Thumb(http, cached);
+            }
+
             var (e, path) = await ResolveAsync(id, db, roots, ct);
             if (e is null || path is null)
             {
@@ -49,13 +61,7 @@ public static class FileEndpoints
             }
 
             var thumb = await preview.ThumbnailAsync(e.Id, e.MTime, path, e.Kind, size ?? 320, ct);
-            if (thumb is null)
-            {
-                return Results.NoContent();
-            }
-
-            http.Response.Headers[HeaderNames.CacheControl] = "private, max-age=86400";
-            return Results.File(thumb, "image/webp");
+            return Thumb(http, thumb);
         });
 
         g.MapGet("/text", async (long id, long? offset, int? length, AnalyzeDbContext db, RootRegistry roots, CancellationToken ct) =>
@@ -81,6 +87,17 @@ public static class FileEndpoints
             var (e, path) = await ResolveAsync(id, db, roots, ct);
             return e is null || path is null ? Results.NotFound() : Results.Ok(await Task.Run(() => PreviewService.ReadMetadata(path, e.Kind), ct));
         });
+    }
+
+    private static IResult Thumb(HttpContext http, string? file)
+    {
+        if (file is null)
+        {
+            return Results.NoContent();
+        }
+
+        http.Response.Headers[HeaderNames.CacheControl] = "private, max-age=86400";
+        return Results.File(file, "image/webp");
     }
 
     private static async Task<(Entry? Entry, string? Path)> ResolveAsync(long id, AnalyzeDbContext db, RootRegistry roots, CancellationToken ct)
