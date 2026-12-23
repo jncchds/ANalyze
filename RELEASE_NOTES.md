@@ -1,6 +1,6 @@
 # Release Notes
 
-## v0.1.16 — 2026-12-22
+## v0.1.16 — 2026-12-23
 
 - feat: search is much faster on large indexes: the first page comes straight from the size or date index or from one read of the table, "Load more" no longer counts all matches again, and the last results stay on screen while a changed filter or sort loads
 - feat: Duplicates and "Similar folders" are kept in memory between visits, so other pages and orders open at once; Insights are counted in one pass over the index instead of about twenty
