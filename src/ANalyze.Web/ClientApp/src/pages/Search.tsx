@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { keepPreviousData, useInfiniteQuery } from '@tanstack/react-query'
 import { api } from '../api/client'
 import { useCategories, useRoots } from '../api/hooks'
@@ -9,10 +9,14 @@ import { PlanDialog } from '../components/PlanDialog'
 import { Empty, ErrorBox, Loading, PageTitle } from '../components/ui'
 import { useScope } from '../hooks/useScope'
 import { useEntryPreview, useUrlOverlay, useUrlParams } from '../hooks/useUrlState'
+import type { SetOptions } from '../hooks/useUrlState'
 import { bytes, count, kindLabel, parseSize } from '../lib/format'
 
 const KINDS: FileKind[] = ['video', 'audio', 'image', 'document', 'pdf', 'ebook', 'text', 'code', 'archive', 'diskImage', 'executable', 'font', 'database', 'model3D', 'other', 'unknown']
 const PAGE = 300
+
+/** Pause in typing after which the name is searched. */
+const TYPING_MS = 250
 
 const BOOL_KEYS = ['uncategorized', 'duplicates', 'dirs', 'emptyDirs', 'brokenLinks', 'sparse', 'hardlinked', 'corrupt', 'asc'] as const
 const NUM_KEYS = ['rootId', 'categoryId', 'minSize', 'maxSize', 'olderThanDays', 'newerThanDays', 'notAccessedDays'] as const
@@ -44,17 +48,31 @@ export default function Search() {
   const plan = planOverlay.value === 'all' ? 'all' : planOverlay.value === 'selection' && selected.size > 0 ? 'selection' : null
   const [q, setQ] = useState(filter.q ?? '')
   // Back/Forward change the filter under the inputs; follow it.
-  useEffect(() => setQ(filter.q ?? ''), [filter.q])
+  useEffect(() => setQ((cur) => (cur.trim() === (filter.q ?? '') ? cur : (filter.q ?? ''))), [filter.q])
 
-  const set = (patch: Partial<Record<keyof SearchFilter, string | number | boolean | undefined>>) => {
+  const set = (patch: Partial<Record<keyof SearchFilter, string | number | boolean | undefined>>, opts?: SetOptions) => {
     const clean = Object.fromEntries(Object.entries(patch).map(([k, v]) => [k, v === undefined || v === '' || v === false ? null : v]))
-    setParams({ ...clean, file: null, fileTab: null, plan: null })
+    setParams({ ...clean, file: null, fileTab: null, plan: null }, opts)
     setSelected(new Set())
   }
 
+  // Search while typing. It replaces the history entry, so Back does not step through every few letters.
+  useEffect(() => {
+    const typed = q.trim()
+    if (typed === (filter.q ?? '')) return
+    const t = setTimeout(() => {
+      setParams({ q: typed || null, file: null, fileTab: null, plan: null }, { replace: true })
+      setSelected(new Set())
+    }, TYPING_MS)
+    return () => clearTimeout(t)
+    // Only typing starts it: a filter changed by Back or a link is copied into the input instead.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [q])
+
   const results = useInfiniteQuery({
     queryKey: ['search', effective],
-    queryFn: ({ pageParam }) => api<EntryList>('/search', { query: { ...(effective as Record<string, string | number | boolean | undefined>), ...pageParam, limit: PAGE } }),
+    // The signal ends a search nobody waits for any more (typed on, page left), on the server too.
+    queryFn: ({ pageParam, signal }) => api<EntryList>('/search', { signal, query: { ...(effective as Record<string, string | number | boolean | undefined>), ...pageParam, limit: PAGE } }),
     initialPageParam: { offset: 0 } as { offset: number; knownTotal?: number },
     // The first page's total goes along, so the server does not count the matches again for every page.
     getNextPageParam: (last, pages) => (pages.length * PAGE < last.total ? { offset: pages.length * PAGE, knownTotal: last.total } : undefined),
@@ -64,7 +82,9 @@ export default function Search() {
   const items = useMemo(() => results.data?.pages.flatMap((p) => p.items) ?? [], [results.data])
   const annotations = useMemo(() => Object.assign({}, ...(results.data?.pages.map((p) => p.annotations) ?? [])), [results.data])
   const first = results.data?.pages[0]
-  const selectedItems = items.filter((i) => selected.has(i.id))
+  const selectedItems = useMemo(() => (selected.size ? items.filter((i) => selected.has(i.id)) : []), [items, selected])
+  const fileIds = useMemo(() => items.filter((i) => !i.isDir).map((i) => i.id), [items])
+  const onToggle = useCallback((id: number) => setSelected((s) => toggle(s, id)), [])
   const hasFilter = Object.keys(filter).some((k) => k !== 'sort' && k !== 'asc')
 
   const onSort = (s: SortKey) => set(s === (filter.sort ?? 'size') ? { asc: !filter.asc } : { sort: s, asc: s === 'name' })
@@ -128,12 +148,13 @@ export default function Search() {
               </option>
             ))}
           </select>
-          <input key={String(filter.ext ?? '')} className="input" placeholder="Extensions: mkv,mp4" defaultValue={filter.ext} onBlur={(e) => set({ ext: e.target.value.trim() || undefined })} aria-label="Extensions" />
-          <input key={String(filter.minSize ?? '')} className="input" placeholder="Min size: 100MB" defaultValue={filter.minSize ? bytes(filter.minSize) : ''} onBlur={(e) => set({ minSize: parseSize(e.target.value) })} aria-label="Minimum size" />
-          <input key={String(filter.olderThanDays ?? '')} className="input" placeholder="Older than (days)" defaultValue={filter.olderThanDays} onBlur={(e) => set({ olderThanDays: e.target.value || undefined })} aria-label="Older than days" />
-          <input key={String(filter.tag ?? '')} className="input" placeholder="Tag" defaultValue={filter.tag} onBlur={(e) => set({ tag: e.target.value.trim() || undefined })} aria-label="Tag" />
-          <input key={String(filter.segment ?? '')} className="input" placeholder="Inside folder named…" defaultValue={filter.segment} onBlur={(e) => set({ segment: e.target.value.trim() || undefined })} aria-label="Folder name" />
-          <input key={String(filter.path ?? '')} className="input" placeholder="Under path: Photos/2021" defaultValue={filter.path} onBlur={(e) => set({ path: e.target.value.trim() || undefined })} aria-label="Path" />
+          {/* The key makes an input take over a value changed by Back or a link; it must differ between the inputs. */}
+          <input key={`ext:${filter.ext ?? ''}`} className="input" placeholder="Extensions: mkv,mp4" defaultValue={filter.ext} onBlur={(e) => set({ ext: e.target.value.trim() || undefined })} aria-label="Extensions" />
+          <input key={`minSize:${filter.minSize ?? ''}`} className="input" placeholder="Min size: 100MB" defaultValue={filter.minSize ? bytes(filter.minSize) : ''} onBlur={(e) => set({ minSize: parseSize(e.target.value) })} aria-label="Minimum size" />
+          <input key={`olderThanDays:${filter.olderThanDays ?? ''}`} className="input" placeholder="Older than (days)" defaultValue={filter.olderThanDays} onBlur={(e) => set({ olderThanDays: e.target.value || undefined })} aria-label="Older than days" />
+          <input key={`tag:${filter.tag ?? ''}`} className="input" placeholder="Tag" defaultValue={filter.tag} onBlur={(e) => set({ tag: e.target.value.trim() || undefined })} aria-label="Tag" />
+          <input key={`segment:${filter.segment ?? ''}`} className="input" placeholder="Inside folder named…" defaultValue={filter.segment} onBlur={(e) => set({ segment: e.target.value.trim() || undefined })} aria-label="Folder name" />
+          <input key={`path:${filter.path ?? ''}`} className="input" placeholder="Under path: Photos/2021" defaultValue={filter.path} onBlur={(e) => set({ path: e.target.value.trim() || undefined })} aria-label="Path" />
           <select className="input" value={filter.extracted ?? ''} onChange={(e) => set({ extracted: e.target.value || undefined })} aria-label="Extracted archives">
             <option value="">Archives: any</option>
             <option value="any">Archives found extracted</option>
@@ -202,9 +223,10 @@ export default function Search() {
           annotations={annotations}
           total={first?.totalSize}
           selected={selected}
-          onToggle={(id) => setSelected((s) => toggle(s, id))}
+          onToggle={onToggle}
           onToggleAll={(all) => setSelected(all ? new Set(items.map((i) => i.id)) : new Set())}
           onOpen={(e: Entry) => preview.open(e.id)}
+          onEnd={results.hasNextPage && !results.isFetchingNextPage && !results.isFetchNextPageError && !results.isPlaceholderData ? () => results.fetchNextPage() : undefined}
           sort={(filter.sort as SortKey) ?? 'size'}
           asc={filter.asc}
           onSort={onSort}
@@ -212,7 +234,7 @@ export default function Search() {
           footer={
             results.hasNextPage ? (
               <button className="btn-secondary" onClick={() => results.fetchNextPage()} disabled={results.isFetchingNextPage}>
-                Load more ({count(items.length)} of {count(first?.total)})
+                {results.isFetchingNextPage ? 'Loading' : 'Load'} more ({count(items.length)} of {count(first?.total)})
               </button>
             ) : undefined
           }
@@ -220,7 +242,7 @@ export default function Search() {
         </div>
       )}
 
-      <EntryDrawer preview={preview} list={items.filter((i) => !i.isDir).map((i) => i.id)} />
+      <EntryDrawer preview={preview} list={fileIds} />
       <PlanDialog
         open={plan !== null}
         onClose={planOverlay.close}

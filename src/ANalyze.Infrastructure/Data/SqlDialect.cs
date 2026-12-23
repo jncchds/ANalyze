@@ -1,4 +1,5 @@
 using System.Data.Common;
+using Microsoft.Data.Sqlite;
 using Npgsql;
 
 namespace ANalyze.Infrastructure.Data;
@@ -20,6 +21,19 @@ public static class SqlDialect
     /// PostgreSQL's planner chooses a sequential scan for such aggregates by itself.
     /// </summary>
     public static string NotIndexed(this DbConnection c) => c.IsPostgres() ? "" : " NOT INDEXED";
+
+    /// <summary>
+    /// Stops what the connection is reading when <paramref name="ct"/> is cancelled, until disposed. SQLite's commands ignore the
+    /// token while a scan finds no row; they then fail with SQLITE_INTERRUPT. PostgreSQL's observe it themselves (async ones).
+    /// </summary>
+    public static CancellationTokenRegistration InterruptOn(this DbConnection c, CancellationToken ct) =>
+        c is SqliteConnection s ? ct.Register(() =>
+        {
+            if (s.Handle is { } h)
+            {
+                SQLitePCL.raw.sqlite3_interrupt(h);
+            }
+        }) : default;
 
     /// <summary>SQLite: <c>INDEXED BY name</c>; nothing on PostgreSQL.</summary>
     public static string IndexedBy(this DbConnection c, string index) => c.IsPostgres() ? "" : $" INDEXED BY {index}";

@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
-import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import clsx from 'clsx'
 import { api, fileUrl } from '../api/client'
 import type { DedupeKeep } from '../api/types'
 import { EntryDrawer } from '../components/EntryDrawer'
@@ -27,6 +28,10 @@ interface Group {
   copies: number
   wasted: number
   members: Member[]
+  /** There are more copies than the listed ones. */
+  more: boolean
+  /** Two copies in different folders, whose folders the comparison page opens on; absent when there are none. */
+  compare?: [number, number] | null
 }
 
 interface FolderPair {
@@ -37,14 +42,8 @@ interface FolderPair {
 }
 
 const PAGE = 50
-const folderOf = (m: Member) => `${m.rootId}:${m.relPath.includes('/') ? m.relPath.slice(0, m.relPath.lastIndexOf('/')) : ''}`
-
-/** The first copy and the first copy in another folder, whose folders the comparison page opens on; null when all are in one folder. */
-function comparePair(g: Group): [number, number] | null {
-  const [first, ...rest] = g.members
-  const other = first && rest.find((m) => folderOf(m) !== folderOf(first))
-  return other ? [first.id, other.id] : null
-}
+/** Copies shown per group; the rest is loaded on request (small common files can have thousands). */
+const SHOWN = 8
 
 const IMAGE_EXT = /\.(jpe?g|png|gif|webp|bmp|heic|avif|tiff?)$/i
 
@@ -59,13 +58,18 @@ export default function Duplicates() {
   const dedupe = useUrlOverlay('dedupe')
   const wizard = dedupe.value === null ? null : dedupe.value === 'all' ? {} : { hashes: [dedupe.value] }
 
-  const groups = useQuery({
+  const page = (offset: number) => ({
     queryKey: ['duplicates', rootId, sort, offset, q],
-    queryFn: () => api<{ groups: Group[]; total: number; wasted: number }>('/duplicates', { query: { rootId, sort, offset, limit: PAGE, q } }),
-    placeholderData: keepPreviousData,
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      api<{ groups: Group[]; total: number; wasted: number; updating: boolean }>('/duplicates', { signal, query: { rootId, sort, offset, limit: PAGE, members: SHOWN, q } }),
   })
+  const qc = useQueryClient()
+  // The page about to be opened is fetched while the pointer is on its way to the click.
+  const prepare = (offset: number) => () => void qc.prefetchQuery(page(offset))
+  const groups = useQuery({ ...page(offset), placeholderData: keepPreviousData })
   const folders = useQuery({ queryKey: ['duplicate-folders'], queryFn: () => api<FolderPair[]>('/duplicates/folders'), enabled: tab === 'folders' })
   const d = groups.data
+  const files = useMemo(() => d?.groups.flatMap((g) => g.members.map((m) => m.id)), [d])
 
   return (
     <>
@@ -112,10 +116,12 @@ export default function Duplicates() {
             <Loading />
           ) : groups.error ? (
             <ErrorBox error={groups.error} />
+          ) : !d?.groups.length && d?.updating ? (
+            <Loading />
           ) : !d?.groups.length ? (
             <Empty>No duplicates found{q ? ' for this filter' : ''}. Duplicates are detected during scans (Settings → duplicate search).</Empty>
           ) : (
-            <div className="space-y-3">
+            <div className={clsx('space-y-3', groups.isPlaceholderData && 'opacity-60')} aria-busy={groups.isPlaceholderData}>
               {d.groups.map((g) => (
                 <div key={g.hash} className="card p-3">
                   <div className="mb-2 flex flex-wrap items-center gap-2 text-sm">
@@ -123,9 +129,9 @@ export default function Duplicates() {
                     <span className="muted">· {bytes(g.size)} each</span>
                     <span className="pill-amber">{bytes(g.wasted)} wasted</span>
                     <span className="flex-1" />
-                    {comparePair(g) && (
+                    {g.compare && (
                       <Link
-                        to={`/duplicates/compare?${new URLSearchParams({ a: String(comparePair(g)![0]), b: String(comparePair(g)![1]), hash: g.hash })}`}
+                        to={`/duplicates/compare?${new URLSearchParams({ a: String(g.compare[0]), b: String(g.compare[1]), hash: g.hash })}`}
                         className="btn-secondary px-2.5 py-1 text-xs"
                         title="The folders these copies are in, compared file by file: whether the rest of the folder is a copy too, and what differs"
                       >
@@ -136,29 +142,17 @@ export default function Duplicates() {
                       Dedupe this…
                     </button>
                   </div>
-                  <ul className="space-y-1">
-                    {g.members.map((m) => (
-                      <li key={m.id} className="flex items-center gap-2 rounded px-1 py-0.5 text-sm hover:bg-accent-faint">
-                        {IMAGE_EXT.test(m.relPath) && <img src={fileUrl(m.id, "thumb", { size: 96 })} alt="" className="h-8 w-8 shrink-0 rounded object-cover" loading="lazy" onError={(e) => (e.currentTarget.style.visibility = "hidden")} />}
-                        <button className="min-w-0 flex-1 truncate text-left" title={m.relPath} onClick={() => preview.open(m.id)}>
-                          <span className="muted">{m.rootName}/</span>
-                          {m.relPath}
-                        </button>
-                        {m.nLink > 1 && <span className="pill-muted" title="Shares storage with other names">linked ×{m.nLink}</span>}
-                        <span className="shrink-0 text-xs muted">{date(m.mTime)}</span>
-                      </li>
-                    ))}
-                  </ul>
+                  <Copies group={g} onOpen={preview.open} />
                 </div>
               ))}
               <div className="flex items-center justify-center gap-3">
-                <button className="btn-secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
+                <button className="btn-secondary" disabled={offset === 0} onPointerEnter={offset > 0 ? prepare(Math.max(0, offset - PAGE)) : undefined} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
                   ← Previous
                 </button>
                 <span className="text-sm muted">
                   {offset + 1}–{Math.min(offset + PAGE, d.total)} of {count(d.total)}
                 </span>
-                <button className="btn-secondary" disabled={offset + PAGE >= d.total} onClick={() => setOffset(offset + PAGE)}>
+                <button className="btn-secondary" disabled={offset + PAGE >= d.total} onPointerEnter={offset + PAGE < d.total ? prepare(offset + PAGE) : undefined} onClick={() => setOffset(offset + PAGE)}>
                   Next →
                 </button>
               </div>
@@ -197,8 +191,42 @@ export default function Duplicates() {
         </Section>
       )}
 
-      <EntryDrawer preview={preview} list={d?.groups.flatMap((g) => g.members.map((m) => m.id))} />
+      <EntryDrawer preview={preview} list={files} />
       {wizard && <DedupeWizard key={dedupe.value} hashes={wizard.hashes} onClose={dedupe.close} />}
+    </>
+  )
+}
+
+/** The files of a group: the first few, or on request all. */
+function Copies({ group, onOpen }: { group: Group; onOpen: (id: number) => void }) {
+  const [all, setAll] = useState(false)
+  const more = useQuery({
+    queryKey: ['duplicates', 'members', group.hash],
+    queryFn: ({ signal }) => api<Member[]>(`/duplicates/${group.hash}/members`, { signal }),
+    enabled: all,
+  })
+  const members = (all && more.data) || group.members
+  return (
+    <>
+      <ul className="space-y-1">
+        {members.map((m) => (
+          <li key={m.id} className="flex items-center gap-2 rounded px-1 py-0.5 text-sm hover:bg-accent-faint">
+            {IMAGE_EXT.test(m.relPath) && <img src={fileUrl(m.id, "thumb", { size: 96 })} alt="" className="h-8 w-8 shrink-0 rounded object-cover" loading="lazy" onError={(e) => (e.currentTarget.style.visibility = "hidden")} />}
+            <button className="min-w-0 flex-1 truncate text-left" title={m.relPath} onClick={() => onOpen(m.id)}>
+              <span className="muted">{m.rootName}/</span>
+              {m.relPath}
+            </button>
+            {m.nLink > 1 && <span className="pill-muted" title="Shares storage with other names">linked ×{m.nLink}</span>}
+            <span className="shrink-0 text-xs muted">{date(m.mTime)}</span>
+          </li>
+        ))}
+      </ul>
+      {group.more && !(all && more.data) && (
+        <button className="link mt-1 px-1 text-xs" onClick={() => (all ? void more.refetch() : setAll(true))} disabled={more.isFetching}>
+          {more.isFetching ? 'Loading…' : more.error ? 'Loading failed, try again' : `Show all ${count(group.copies)} copies`}
+        </button>
+      )}
+      {all && more.data && more.data.length >= 1000 && <div className="px-1 text-xs muted">The first 1,000 are shown.</div>}
     </>
   )
 }

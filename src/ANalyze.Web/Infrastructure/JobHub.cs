@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using ANalyze.Infrastructure;
 using ANalyze.Infrastructure.Data;
@@ -14,7 +16,7 @@ public sealed class JobHub(JobBoard board) : Hub
     public IReadOnlyCollection<JobProgress> GetStatus() => board.All;
 }
 
-public sealed class JobHubObserver(IHubContext<JobHub> hub, Caches caches) : IJobObserver
+public sealed class JobHubObserver(IHubContext<JobHub> hub, Caches caches, RecentResults recent) : IJobObserver
 {
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> _phases = new();
 
@@ -27,6 +29,7 @@ public sealed class JobHubObserver(IHubContext<JobHub> hub, Caches caches) : IJo
         {
             // Cached summaries (sidebar counters, overview) are stale once a job finishes or moves on to its next step.
             caches.Invalidate();
+            recent.Clear();
         }
 
         _ = hub.Clients.All.SendAsync("progress", progress);
@@ -51,7 +54,8 @@ public sealed class Caches(IHubContext<JobHub> hub, DbSetup database, IOptions<A
     private static readonly string AppVersion = typeof(Caches).Assembly.GetName().Version?.ToString() ?? "";
 
     /// <summary>How long <see cref="GetAsync"/> waits for a fresh value before it answers with the stale one, when asked to.</summary>
-    private static readonly TimeSpan FreshWait = TimeSpan.FromSeconds(5);
+    public TimeSpan FreshWait { get; set; } = TimeSpan.FromMilliseconds(400);
+
     /// <summary>A fresh value is recomputed after this long anyway (changes that no job reports).</summary>
     private static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(10);
 
@@ -65,9 +69,15 @@ public sealed class Caches(IHubContext<JobHub> hub, DbSetup database, IOptions<A
         public DateTimeOffset At;
         public Task? Running;
 
+        /// <summary>Completed when the running refresh should not wait for <see cref="MinGap"/> any longer.</summary>
+        public TaskCompletionSource Hurry = NewHurry();
+
         /// <summary>A request got no value: tell the UI when there is one.</summary>
         public bool Announce;
     }
+
+    /// <summary>Completed under the slot's lock: the refresh must go on elsewhere, not right there.</summary>
+    private static TaskCompletionSource NewHurry() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Slot> _slots = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _activeJobs = new();
@@ -93,16 +103,16 @@ public sealed class Caches(IHubContext<JobHub> hub, DbSetup database, IOptions<A
     /// The value as JSON, also stored on disk (keys must come from a small fixed set). With <paramref name="wait"/> the first request
     /// gets null when there is no value after that long; the UI is told ("refreshed") once there is.
     /// </summary>
-    public async Task<JsonElement?> JsonAsync(string key, Func<Task<object>> factory, TimeSpan? wait = null)
+    public async Task<JsonElement?> JsonAsync(string key, Func<Task<object>> factory, TimeSpan? wait = null, bool fresh = false)
     {
-        var file = Path.Combine(options.Value.DataDir, "cache", string.Concat(key.Select(c => char.IsAsciiLetterOrDigit(c) ? c : '_')) + ".json");
+        var file = FileOf(key, ".json");
         var slot = _slots.GetOrAdd(key, _ => new Slot { Value = Load(file) });
         var value = GetAsync(key, async () =>
         {
             var v = new Json(JsonSerializer.SerializeToElement(await factory(), json.Value.SerializerOptions));
             Save(file, v);
             return v;
-        });
+        }, fresh);
         if (wait is { } w && await Task.WhenAny(value, Task.Delay(w)) != value)
         {
             lock (slot)
@@ -119,6 +129,77 @@ public sealed class Caches(IHubContext<JobHub> hub, DbSetup database, IOptions<A
 
         return (await value).Value;
     }
+
+    private string FileOf(string key, string extension) =>
+        Path.Combine(options.Value.DataDir, "cache", string.Concat(key.Select(c => char.IsAsciiLetterOrDigit(c) ? c : '_')) + extension);
+
+    /// <summary>A long list of plain numbers, stored on disk like <see cref="JsonAsync"/> but as raw bytes.</summary>
+    public Task<T[]> ArrayAsync<T>(string key, Func<T[]> factory, bool fresh = false)
+        where T : unmanaged
+    {
+        var file = FileOf(key, ".bin");
+        _slots.GetOrAdd(key, _ => new Slot { Value = LoadArray<T>(file) });
+        return GetAsync(key, () =>
+        {
+            var v = factory();
+            SaveArray(file, v);
+            return Task.FromResult(v);
+        }, fresh);
+    }
+
+    /// <summary>First in the file: written by another version, for another database or another type, it is not read.</summary>
+    private string Header<T>() => $"{AppVersion}|{database.Describe()}|{typeof(T).FullName}|{Unsafe.SizeOf<T>()}";
+
+    private T[]? LoadArray<T>(string file)
+        where T : unmanaged
+    {
+        try
+        {
+            if (!File.Exists(file))
+            {
+                return null;
+            }
+
+            using var r = new BinaryReader(File.OpenRead(file));
+            if (r.ReadString() != Header<T>())
+            {
+                return null;
+            }
+
+            var items = new T[r.ReadInt32()];
+            r.BaseStream.ReadExactly(MemoryMarshal.AsBytes(items.AsSpan()));
+            return items;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or OverflowException or FormatException or OutOfMemoryException)
+        {
+            return null;
+        }
+    }
+
+    private void SaveArray<T>(string file, T[] items)
+        where T : unmanaged
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            var tmp = file + ".tmp";
+            using (var w = new BinaryWriter(File.Create(tmp)))
+            {
+                w.Write(Header<T>());
+                w.Write(items.Length);
+                w.Write(MemoryMarshal.AsBytes(items.AsSpan()));
+            }
+
+            File.Move(tmp, file, overwrite: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log.LogDebug(e, "Could not store {File}", file);
+        }
+    }
+
+    /// <summary>Whether the value last returned for the key is being replaced by a newer one.</summary>
+    public bool IsRefreshing(string key) => _slots.TryGetValue(key, out var s) && s.Running is not null;
 
     private Json? Load(string file)
     {
@@ -150,8 +231,9 @@ public sealed class Caches(IHubContext<JobHub> hub, DbSetup database, IOptions<A
     }
 
     /// <param name="fresh">
-    /// While no job runs, a stale value is brought up to date before answering (for at most a few seconds): what a finished plan
-    /// changed shows at once. While one runs the stale value is returned as usual.
+    /// While no job runs, a value older than the last job is brought up to date without delay, and the request waits for it a moment
+    /// (<see cref="FreshWait"/>): what a finished plan changed usually shows at once. When it takes longer, or while a job runs, the
+    /// stale value is returned as usual.
     /// </param>
     public async Task<T> GetAsync<T>(string key, Func<Task<T>> factory, bool fresh = false)
         where T : class
@@ -162,15 +244,23 @@ public sealed class Caches(IHubContext<JobHub> hub, DbSetup database, IOptions<A
         lock (slot)
         {
             var now = DateTimeOffset.UtcNow;
-            var stale = slot.Version != Interlocked.Read(ref _version) || now - slot.At > MaxAge;
+            var outdated = slot.Version != Interlocked.Read(ref _version);
+            var stale = outdated || now - slot.At > MaxAge;
+            fresh = fresh && outdated;
             if (stale && slot.Running is null)
             {
                 // A value computed less than MinGap ago is kept that long before the next computation starts.
                 var wait = slot.Value is null || fresh ? TimeSpan.Zero : slot.At + MinGap - now;
+                slot.Hurry = NewHurry();
                 slot.Running = Task.Run(() => RefreshAsync(key, slot, factory, wait));
             }
 
-            if (slot.Value is T value && !(fresh && stale))
+            if (fresh)
+            {
+                slot.Hurry.TrySetResult();
+            }
+
+            if (slot.Value is T value && !fresh)
             {
                 return value;
             }
@@ -205,7 +295,7 @@ public sealed class Caches(IHubContext<JobHub> hub, DbSetup database, IOptions<A
         {
             if (wait > TimeSpan.Zero)
             {
-                await Task.Delay(wait);
+                await Task.WhenAny(Task.Delay(wait), slot.Hurry.Task);
             }
 
             // Invalidations during the computation leave the result stale, so the next request starts another.

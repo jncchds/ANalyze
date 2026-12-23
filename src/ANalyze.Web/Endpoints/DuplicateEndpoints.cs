@@ -9,47 +9,52 @@ public static class DuplicateEndpoints
 {
     public sealed record Member(long Id, int RootId, string RootName, string RelPath, long MTime, int NLink, string Identity);
 
-    public sealed record Group(string Hash, long Size, int Copies, long Wasted, List<Member> Members);
+    /// <param name="Members">The oldest ones (of a large group: any); <paramref name="Copies"/> or more names exist.</param>
+    /// <param name="Compare">Two copies in different folders, for comparing these.</param>
+    public sealed record Group(string Hash, long Size, int Copies, long Wasted, List<Member> Members, bool More, long[]? Compare);
+
+    /// <summary>Copies read per group at least, to see whether it still is one and to find two folders to compare.</summary>
+    private const int Probe = 20;
 
     public static void MapDuplicateEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/duplicates", async (int? rootId, string? path, long? minSize, string? sort, string? q, int? offset, int? limit, DbSetup database, RootRegistry roots, Caches caches) =>
+        api.MapGet("/duplicates", async (int? rootId, string? path, long? minSize, string? sort, string? q, int? offset, int? limit, int? members, DbSetup database, RootRegistry roots, Caches caches, RecentResults recent, CancellationToken ct) =>
         {
-            // The groups are found once and kept for the unfiltered list; pages and orders come from memory.
-            var all = string.IsNullOrWhiteSpace(q) && string.IsNullOrWhiteSpace(path) && minSize is null or 0
-                ? await caches.GetAsync($"duplicates:{rootId}", () => Task.FromResult(FindGroups(database, rootId, null, 0, null)), fresh: true)
-                : FindGroups(database, rootId, path, minSize ?? 0, q);
+            // The groups are found once: kept for good for the unfiltered list, for a while for a filter. Pages and orders come from memory.
+            var key = $"duplicates:{rootId}";
+            var filtered = !string.IsNullOrWhiteSpace(q) || !string.IsNullOrWhiteSpace(path) || minSize > 0;
+            var all = !filtered
+                ? await caches.ArrayAsync(key, () => FindGroups(database, rootId, null, 0, null, CancellationToken.None), fresh: true)
+                : await recent.GetAsync(("duplicates", rootId, path, minSize, q), () =>
+                {
+                    var found = FindGroups(database, rootId, path, minSize ?? 0, q, ct);
+                    return Task.FromResult((found, found.Length * 32L));
+                });
             var ordered = sort switch
             {
                 "size" => all.OrderByDescending(g => g.Size).ThenBy(g => g.Hash),
                 "copies" => all.OrderByDescending(g => g.Copies).ThenByDescending(g => g.Size).ThenBy(g => g.Hash),
                 _ => all.OrderByDescending(g => (g.Copies - 1) * g.Size).ThenBy(g => g.Hash),
             };
-            var hashes = ordered.Skip(Math.Max(0, offset ?? 0)).Take(Math.Clamp(limit ?? 50, 1, 500)).Select(g => g.Hash.ToString("x32")).ToList();
-
+            var page = ordered.Skip(Math.Max(0, offset ?? 0)).Take(Math.Clamp(limit ?? 50, 1, 500)).ToList();
             using var c = database.Open();
-            var members = hashes.Count == 0 ? [] : Sql.Query(c, $"""
-                SELECT Id, RootId, RelPath, MTime, NLink, {Sql.Identity}, FullHash, Size FROM Entries
-                WHERE FullHash IN ({string.Join(",", hashes.Select((_, i) => "@h" + i))}) AND IsDir = FALSE AND IsSymlink = FALSE
-                ORDER BY MTime
-                """, r => (Hash: r.GetString(6), Size: r.GetInt64(7), M: new Member(r.GetInt64(0), r.GetInt32(1), roots.Get(r.GetInt32(1))?.Name ?? "?", r.GetString(2), r.GetInt64(3), r.GetInt32(4), r.GetString(5))),
-                hashes.Select((h, i) => ("@h" + i, (object?)h)).ToArray());
-            // The files are as of now: a group that lost its copies since the groups were found is left out.
-            var byHash = members.GroupBy(m => m.Hash).ToDictionary(g => g.Key);
-            var groups = hashes.Where(byHash.ContainsKey).Select(h =>
-            {
-                var g = byHash[h];
-                var (copies, size) = (g.Select(x => x.M.Identity).Distinct().Count(), g.Max(x => x.Size));
-                return new Group(h, size, copies, (copies - 1) * size, g.Select(x => x.M).ToList());
-            }).Where(g => g.Copies > 1).ToList();
-            return new { groups, total = (long)all.Length, wasted = all.Sum(g => (g.Copies - 1) * g.Size) };
+            var groups = ReadGroups(c, page, Math.Clamp(members ?? 200, 1, 1000), roots);
+            // `updating`: the list may still hold groups a job has just resolved; "refreshed" follows.
+            return new { groups, total = (long)all.Length, wasted = all.Sum(g => (g.Copies - 1) * g.Size), updating = !filtered && caches.IsRefreshing(key) };
+        });
+
+        // Every copy of one group.
+        api.MapGet("/duplicates/{hash}/members", (string hash, DbSetup database, RootRegistry roots) =>
+        {
+            using var c = database.Open();
+            return Sql.Query(c, $"SELECT {MemberColumns} FROM Entries WHERE FullHash = @h AND IsDir = FALSE AND IsSymlink = FALSE ORDER BY MTime, Id LIMIT 1000", r => ReadMember(r, roots).Member, ("@h", hash));
         });
 
         // Pairs of folders that share many identical files: usually a copied backup or an extracted archive.
         api.MapGet("/duplicates/folders", async (int? limit, DbSetup database, RootRegistry roots, Caches caches) =>
         {
             var n = Math.Clamp(limit ?? 30, 1, 200);
-            return await caches.GetAsync($"duplicate-folders:{n}", () => Task.FromResult(SimilarFolders(database, roots, n)), fresh: true);
+            return await caches.JsonAsync($"duplicate-folders:{n}", () => Task.FromResult<object>(SimilarFolders(database, roots, n)), fresh: true);
         });
 
         // Two folders compared file by file, by path below each (the comparison view of extracted archives): usually the parent folders of
@@ -81,10 +86,58 @@ public static class DuplicateEndpoints
     /// <summary>A set of identical files; the hash as a number, because there can be hundreds of thousands in memory.</summary>
     private readonly record struct Found(UInt128 Hash, long Size, int Copies);
 
+    private const string MemberColumns = $"Id, RootId, RelPath, MTime, NLink, {Sql.Identity}, FullHash, Size, ParentId";
+
+    private static (string Hash, long Size, long? Folder, Member Member) ReadMember(System.Data.Common.DbDataReader r, RootRegistry roots) =>
+        (r.GetString(6), r.GetInt64(7), r.NullableLong(8), new Member(r.GetInt64(0), r.GetInt32(1), roots.Get(r.GetInt32(1))?.Name ?? "?", r.GetString(2), r.GetInt64(3), r.GetInt32(4), r.GetString(5)));
+
+    /// <summary>
+    /// The groups with their files as of now: one that lost its copies since the groups were found is left out. Of a group with more
+    /// copies than are shown only some are read; it may have many thousands.
+    /// </summary>
+    private static List<Group> ReadGroups(System.Data.Common.DbConnection c, List<Found> found, int shown, RootRegistry roots)
+    {
+        var most = Math.Max(shown, Probe);
+        var small = found.Where(f => f.Copies <= most).Select(f => f.Hash.ToString("x32")).ToList();
+        var rows = small.Count == 0 ? [] : Sql.Query(c, $"""
+            SELECT {MemberColumns} FROM Entries
+            WHERE FullHash IN ({string.Join(",", small.Select((_, i) => "@h" + i))}) AND IsDir = FALSE AND IsSymlink = FALSE
+            """, r => ReadMember(r, roots), small.Select((h, i) => ("@h" + i, (object?)h)).ToArray());
+        foreach (var f in found.Where(f => f.Copies > most))
+        {
+            rows.AddRange(Sql.Query(c, $"SELECT {MemberColumns} FROM Entries WHERE FullHash = @h AND IsDir = FALSE AND IsSymlink = FALSE LIMIT {most}", r => ReadMember(r, roots), ("@h", f.Hash.ToString("x32"))));
+        }
+
+        var byHash = rows.GroupBy(m => m.Hash).ToDictionary(g => g.Key, g => g.OrderBy(m => m.Member.MTime).ThenBy(m => m.Member.Id).ToList());
+        var groups = new List<Group>();
+        foreach (var f in found)
+        {
+            var hash = f.Hash.ToString("x32");
+            if (!byHash.TryGetValue(hash, out var g))
+            {
+                continue;
+            }
+
+            var large = f.Copies > most;
+            var copies = large ? f.Copies : g.Select(m => m.Member.Identity).Distinct().Count();
+            if (copies < 2)
+            {
+                continue;
+            }
+
+            var size = g.Max(m => m.Size);
+            var other = g.FirstOrDefault(m => m.Folder != g[0].Folder).Member;
+            groups.Add(new Group(hash, size, copies, (copies - 1) * size, [.. g.Take(shown).Select(m => m.Member)], large || g.Count > shown, other is null ? null : [g[0].Member.Id, other.Id]));
+        }
+
+        return groups;
+    }
+
     /// <summary>Every group with at least one copy in the scope.</summary>
-    private static Found[] FindGroups(DbSetup database, int? rootId, string? path, long minSize, string? name)
+    private static Found[] FindGroups(DbSetup database, int? rootId, string? path, long minSize, string? name, CancellationToken ct)
     {
         using var c = database.Open();
+        using var stop = c.InterruptOn(ct);
         var (scope, args) = Sql.ScopeOf(rootId, path, "s");
         var filter = scope;
         if (!string.IsNullOrWhiteSpace(name))
@@ -103,23 +156,63 @@ public static class DuplicateEndpoints
         // A name or a folder has few matches: start from those. Otherwise read the table once, front to back.
         var (from, repeated) = !string.IsNullOrWhiteSpace(name) || !string.IsNullOrWhiteSpace(path) ? ("Entries", "FullHash IS NOT NULL")
             : ("Entries" + c.NotIndexed(), $"FullHash IN ({Sql.RepeatedHashes})");
-        return [.. Sql.Query(c, $"""
+        try
+        {
+            return [.. Sql.Query(c, $"""
             SELECT FullHash, MAX(Size), COUNT(DISTINCT {Sql.Identity}) FROM {from}
             WHERE {repeated}{inScope} AND IsDir = FALSE AND IsSymlink = FALSE
             GROUP BY FullHash HAVING COUNT(DISTINCT {Sql.Identity}) > 1
             """, r => new Found(UInt128.Parse(r.GetString(0), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture), r.GetInt64(1), r.GetInt32(2)), args)];
+        }
+        catch (System.Data.Common.DbException e) when (ct.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The search was cancelled", e, ct);
+        }
     }
+
+    /// <summary>Copies of one content paired with each other at most: pairs grow with the square, and a file found everywhere says little about two folders.</summary>
+    private const int MaxPaired = 200;
 
     private static List<object> SimilarFolders(DbSetup database, RootRegistry roots, int limit)
     {
         using var c = database.Open();
-        var rows = Sql.Query(c, $"""
-            SELECT a.ParentId, b.ParentId, COUNT(*) AS n, SUM(a.Size) AS bytes FROM Entries a
-            JOIN Entries b ON b.FullHash = a.FullHash AND b.ParentId > a.ParentId AND b.IsDir = FALSE
-            WHERE a.FullHash IS NOT NULL AND a.IsDir = FALSE AND a.Size > 0
-              AND NOT (a.Inode <> 0 AND a.Inode = b.Inode AND a.Dev = b.Dev)
-            GROUP BY a.ParentId, b.ParentId ORDER BY bytes DESC LIMIT {limit}
-            """, r => (A: r.GetInt64(0), B: r.GetInt64(1), Files: r.GetInt64(2), Bytes: r.GetInt64(3)));
+        // Paired here rather than by a self-join, which looks up every copy once per copy, all over the disk.
+        var copies = new Dictionary<UInt128, List<(long Folder, long Size, long Inode, long Dev)>>();
+        Sql.Query(c, $"SELECT FullHash, ParentId, Size, Inode, Dev FROM Entries{c.NotIndexed()} WHERE FullHash IN ({Sql.RepeatedHashes}) AND IsDir = FALSE AND Size > 0 AND ParentId IS NOT NULL", r =>
+        {
+            var hash = UInt128.Parse(r.GetString(0), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
+            if (!copies.TryGetValue(hash, out var list))
+            {
+                copies[hash] = list = [];
+            }
+
+            if (list.Count < MaxPaired)
+            {
+                list.Add((r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4)));
+            }
+
+            return false;
+        });
+        var pairs = new Dictionary<(long A, long B), (long Files, long Bytes)>();
+        foreach (var list in copies.Values)
+        {
+            for (var i = 0; i < list.Count; i++)
+            {
+                for (var k = i + 1; k < list.Count; k++)
+                {
+                    var (x, y) = (list[i], list[k]);
+                    if (x.Folder == y.Folder || (x.Inode != 0 && x.Inode == y.Inode && x.Dev == y.Dev))
+                    {
+                        continue;
+                    }
+
+                    ref var p = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(pairs, (Math.Min(x.Folder, y.Folder), Math.Max(x.Folder, y.Folder)), out _);
+                    p = (p.Files + 1, p.Bytes + x.Size);
+                }
+            }
+        }
+
+        var rows = pairs.OrderByDescending(p => p.Value.Bytes).ThenBy(p => p.Key).Take(limit).Select(p => (p.Key.A, p.Key.B, p.Value.Files, p.Value.Bytes)).ToList();
         var ids = rows.SelectMany(r => new[] { r.A, r.B }).Distinct().ToList();
         var info = ids.Count == 0 ? [] : Sql.Query(c, $"SELECT Id, RootId, RelPath, FileCount, TotalSize FROM Entries WHERE Id IN ({string.Join(",", ids)})",
             r => (Id: r.GetInt64(0), RootId: r.GetInt32(1), RelPath: r.GetString(2), Files: r.GetInt64(3), Size: r.GetInt64(4))).ToDictionary(x => x.Id);

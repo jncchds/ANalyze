@@ -209,13 +209,17 @@ phase change only marks values stale; the next request gets the old value at onc
 every 60 s, own connection / `DbContext`, not cancelled with the request), and when it is done SignalR sends `refreshed` with the key so the
 UI refetches. Only the very first request for a key waits. `Caches.JsonAsync` (overview, insights, reclaimable space) also keeps the last value in
 `<DataDir>/cache/<key>.json` (used only by the same app version and database), so a restart starts with it; `/summary` leaves `reclaimable` out until
-it is known instead of making the sidebar wait. `/duplicates` without a filter and `/duplicates/folders` are cached with `fresh: true`: while no job
-runs, a stale value is recomputed before answering (at most 5 s), so a finished plan shows at once. The aggregates over all files or a whole root read `Sql.FullScan(c)`
-(`Entries e NOT INDEXED`; nothing extra on PostgreSQL, whose planner scans sequentially by itself): left alone SQLite walks an index on a low-selectivity column (IsDir, RootId, CategoryId, ParentId) and fetches
-every row in index order, random I/O that is many times slower on spinning or busy disks. Insights are counted
+it is known instead of making the sidebar wait. `/duplicates` without a filter
+(`Caches.ArrayAsync`: the groups as raw numbers in `cache/*.bin`) and `/duplicates/folders` are cached with `fresh: true`: while no job runs, a value older
+than the last job is recomputed at once and the request waits for it up to `FreshWait` (0.4 s), so a finished plan usually shows immediately; after that the
+stale value is sent (`updating: true`) and "refreshed" follows. The files of the shown groups are always read live, at most 20 or as many as are shown
+(`members`) per group; `/duplicates/{hash}/members` lists the rest. `RecentResults` keeps what the last searches found (ids and numbers, 32 MB, 2 min),
+never stale: a job's step or end and every changing API request clear it. Insights are counted
 in one pass too: `InsightEndpoints.Condition` writes the `SearchFilter` parts they use as SQL (a test compares every insight with its search). Search
-(`BrowseEndpoints.FindAsync`) reads the table front to back when the filter needs every row (`SearchFilter.NeedsScan`), takes a page from the index of
-the sort column when there are enough matches (`PageFromIndex`), and counts only for the first page (`knownTotal` on the others). The overview computes its breakdowns (totals,
+(`Searcher`) reads the table once per filter, for the ids, sizes and dates of up to 100,000 matches, and keeps them in `RecentResults`: other pages and orders
+then only read the rows they show. The table is read front to back when the filter needs every row (`SearchFilter.NeedsScan`). With more matches, or without a
+filter, only the total is kept and a page comes from the index of the sort column when there are enough matches (`PageFromIndex`). The UI searches while
+typing and aborts the request before; `SqlDialect.InterruptOn` makes that stop the read in SQLite too. The overview computes its breakdowns (totals,
 category, kind, extension, age, size) in one grouped pass, and "heaviest folders" groups by `ParentId` before joining the top 25.
 
 ## Activity log

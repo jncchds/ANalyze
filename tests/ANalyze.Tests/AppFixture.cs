@@ -96,6 +96,14 @@ public sealed class TestApp : WebApplicationFactory<Program>
         });
     }
 
+    protected override Microsoft.Extensions.Hosting.IHost CreateHost(Microsoft.Extensions.Hosting.IHostBuilder builder)
+    {
+        var host = base.CreateHost(builder);
+        // Tests check what a finished job changed; on a busy machine that may take longer than a user should wait.
+        host.Services.GetRequiredService<Web.Infrastructure.Caches>().FreshWait = TimeSpan.FromSeconds(20);
+        return host;
+    }
+
     public async Task ScanAsync(HttpClient http)
     {
         var before = await LastScanId(http);

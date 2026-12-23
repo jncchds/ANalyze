@@ -1,5 +1,15 @@
 # Release Notes
 
+## v0.1.17 — 2026-12-23
+
+- feat: Search looks for the name while you type; a search you typed past is stopped, on the server too
+- feat: other orders and further pages of a search come from memory instead of reading the whole index again, and more results load by themselves when you scroll to the end
+- feat: Duplicates opens without waiting for a recount (it follows by itself), also after a restart; pages of a filtered list come from memory, and the next page is fetched when the pointer is on the button
+- feat: a duplicate group shows its first 8 copies and "Show all" for the rest, so small files with thousands of copies no longer slow the page down
+- fix: Duplicates could wait 5 seconds after a scan and still show the old list
+- fix: "Similar folders" could take minutes when one file had thousands of copies
+- fix: the filter boxes on the Search page could appear several times
+
 ## v0.1.16 — 2026-12-23
 
 - feat: search is much faster on large indexes: the first page comes straight from the size or date index or from one read of the table, "Load more" no longer counts all matches again, and the last results stay on screen while a changed filter or sort loads
