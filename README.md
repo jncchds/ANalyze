@@ -395,6 +395,16 @@ cd src/ANalyze.Web/ClientApp && npm ci && npm run typecheck && npm run lint && n
 docker compose -f docker-compose.dev.yml up --build
 ```
 
+To try a branch before it is merged, tag it for a development build. The same command again moves the tag to a newer commit:
+
+```bash
+git tag -f "v$(cat VERSION)-dev" && git push -f origin "v$(cat VERSION)-dev"
+```
+
+It publishes the images `jncchds/analyze:latest-dev` and `:<VERSION>-dev`, and the desktop apps as a draft release `v<VERSION>-dev` (visible only to
+those who can write to the repository). `latest` and the real releases stay as they are. Running the workflow by hand on a branch does the same.
+Use a separate data folder to try one: it may change the database in a way the released version cannot read.
+
 Front-end hot reload: `npm run dev` in `ClientApp` proxies `/api` and `/hubs` to `http://127.0.0.1:5199`.
 The design and its rules are described in [AGENTS.md](AGENTS.md); changes per version are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 

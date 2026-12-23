@@ -9,6 +9,7 @@
 - fix: Duplicates could wait 5 seconds after a scan and still show the old list
 - fix: "Similar folders" could take minutes when one file had thousands of copies
 - fix: the filter boxes on the Search page could appear several times
+- feat: development builds of a branch: the tag `v<VERSION>-dev` publishes the images `latest-dev` and `<VERSION>-dev` and a draft release with the desktop apps
 
 ## v0.1.16 — 2026-12-23
 

@@ -500,4 +500,7 @@ not resolve `ports.ubuntu.com`.
 Builds of `main` also set the Docker Hub description (job `docker-merge`): `.github/scripts/dockerhub-readme.mjs` turns `README.md` into it (relative
 links and images → GitHub URLs, `#section` links → the README on GitHub, GitHub alerts → bold labels, a repository link at
 `<!-- dockerhub:github-link -->`, cut at 25,000 bytes) and `peter-evans/dockerhub-description` uploads it; `DOCKERHUB_TOKEN` needs the
-"Read, Write, Delete" scope. Keep README links relative (or absolute) and its images in the repository so both sites show them.
+"Read, Write, Delete" scope. **Development builds:** the tag `v<VERSION>-dev` on any commit, or running the workflow by hand on a branch other than
+main, publishes the images `latest-dev` and `<VERSION>-dev` and a *draft* prerelease `v<VERSION>-dev` with the desktop apps, replaced by later ones of
+the same version; `latest`, `<VERSION>` and real releases are not touched. The job `version` decides this and refuses `v*` tags that do not fit
+`VERSION`; the file itself never gets the suffix, so the app shows the plain version. Keep README links relative (or absolute) and its images in the repository so both sites show them.
