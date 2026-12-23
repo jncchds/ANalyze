@@ -1,3 +1,4 @@
+using ANalyze.Domain;
 using ANalyze.Infrastructure.Data;
 using ANalyze.Infrastructure.Roots;
 using ANalyze.Web.Api;
@@ -73,14 +74,69 @@ public static class DuplicateEndpoints
                 return Results.Problem("Both copies are in the same folder.", statusCode: 400);
             }
 
-            // When one folder holds the other, the outer one is compared without the inner one's files.
-            var (la, capA) = FilesBelow(c, fa, Inner(fa, fb));
-            var (lb, capB) = FilesBelow(c, fb, Inner(fb, fa));
-            var files = CompareFolders(la, lb);
+            var (files, capped) = Compare(c, fa, fb);
             var copies = string.IsNullOrEmpty(hash) ? null : Sql.Query(c, "SELECT Id, RootId, RelPath, ParentId FROM Entries WHERE FullHash = @h AND IsDir = FALSE AND IsSymlink = FALSE ORDER BY RootId, RelPath LIMIT 200",
                 r => new { id = r.GetInt64(0), rootId = r.GetInt32(1), root = roots.Get(r.GetInt32(1))?.Name, relPath = r.GetString(2), parentId = r.NullableLong(3) }, ("@h", hash));
-            return Results.Ok(new { a = fa, b = fb, files, capped = capA || capB, copies });
+            return Results.Ok(new { a = fa, b = fb, files, capped, copies });
         });
+
+        // A dedupe plan from that comparison: the duplicates in one folder go (or become hard links), the other folder keeps its files.
+        // Only files with the same content hash; `moved` includes those at another path in the kept folder, `dir` limits it to a subfolder.
+        api.MapPost("/plans/dedupe-folders", async (FolderDedupeBody b, DbSetup database, RootRegistry roots, ANalyze.Actions.PlanBuilder builder, CancellationToken ct) =>
+        {
+            List<(long, long)> pairs;
+            string name;
+            using (var c = database.Open())
+            {
+                var (fa, fb) = (FolderOf(c, b.Keep, roots), FolderOf(c, b.Remove, roots));
+                if (fa is null || fb is null)
+                {
+                    return Results.NotFound();
+                }
+
+                if (fa.Id == fb.Id)
+                {
+                    return Results.Problem("Both are the same folder.", statusCode: 400);
+                }
+
+                pairs = Pairs(Compare(c, fa, fb).Files, b.Dir, b.Moved);
+                name = $"Dedupe {Name(fb)}, keep {Name(fa)}";
+            }
+
+            if (pairs.Count == 0)
+            {
+                return Results.Problem("No files with the same content hash in both folders.", statusCode: 400);
+            }
+
+            var req = new ANalyze.Actions.DedupePairsRequest(b.Name ?? name, b.Op, pairs);
+            return await PlanEndpoints.Run(b.PlanId, () => builder.CreatePairsAsync(req, ct), id => builder.AddPairsAsync(id, req, ct));
+        });
+    }
+
+    /// <param name="Keep">The folder that keeps its files (entry id).</param>
+    /// <param name="Remove">The folder whose duplicates go.</param>
+    public sealed record FolderDedupeBody(long Keep, long Remove, ActionOp Op, string? Dir, bool Moved = true, string? Name = null, int? PlanId = null);
+
+    private static string Name(CompareSide s) => $"{s.Root}/{s.RelPath}".TrimEnd('/');
+
+    /// <summary>The files of b to remove, each with a's file that is kept (comparison of the kept folder a with b).</summary>
+    private static List<(long Remove, long Keep)> Pairs(List<CompareFile> files, string? dir, bool moved)
+    {
+        var below = string.IsNullOrEmpty(dir?.Trim('/')) ? "" : dir.Trim('/') + "/";
+        var pairs = new List<(long, long)>();
+        foreach (var f in files.Where(f => f.EntryId is not null && !f.Linked && f.Size > 0 && f.Path.StartsWith(below, StringComparison.Ordinal)))
+        {
+            if (f is { State: "matched", Crc: "match", SourceId: { } same })
+            {
+                pairs.Add((f.EntryId!.Value, same));
+            }
+            else if (moved && f is { State: "extra", ElsewhereId: { } other })
+            {
+                pairs.Add((f.EntryId!.Value, other));
+            }
+        }
+
+        return pairs;
     }
 
     /// <summary>A set of identical files; the hash as a number, because there can be hundreds of thousands in memory.</summary>
@@ -229,15 +285,16 @@ public static class DuplicateEndpoints
     /// One path below the two folders. State: <c>matched</c> (same size: <c>crc</c> = match when both have the same content hash,
     /// unchecked when one has none), <c>corrupt</c> (same size, other content hash), <c>differs</c> (other size), <c>missing</c> (only in a),
     /// <c>extra</c> (only in b; <c>size</c> is b's). <c>entryId</c>/<c>diskSize</c>/<c>diskMTime</c>/<c>target</c> are b's file, <c>sourceId</c>/<c>sourceMTime</c>
-    /// a's; <c>elsewhere</c> is a path in the other folder with the same content, for a file found only on one side.
+    /// a's; <c>elsewhere</c> (<c>elsewhereId</c>) is a path in the other folder with the same content, for a file found only on one side.
+    /// <c>linked</c>: both are hard links to one file, so there is nothing to save.
     /// </summary>
     public sealed record CompareFile(string Path, long Size, string State, string? Target, long? EntryId, long? DiskSize, bool Checkable, string? Crc, long? DiskMTime,
-        long? SourceId, long? SourceMTime, string? Elsewhere);
+        long? SourceId, long? SourceMTime, string? Elsewhere, long? ElsewhereId = null, bool Linked = false);
 
     /// <summary>Files read per folder at most.</summary>
     private const int MaxCompareFiles = 50_000;
 
-    private sealed record FileAt(long Id, string Path, string RelPath, long Size, long MTime, string? Hash);
+    private sealed record FileAt(long Id, string Path, string RelPath, long Size, long MTime, string? Hash, string Identity);
 
     private static CompareSide? FolderOf(System.Data.Common.DbConnection c, long id, RootRegistry roots)
     {
@@ -263,8 +320,8 @@ public static class DuplicateEndpoints
     {
         var (range, args) = Sql.ScopeOf(f.RootId, f.RelPath, "e");
         var cut = f.RelPath.Length == 0 ? 0 : f.RelPath.Length + 1;
-        var list = Sql.Query(c, $"SELECT Id, RelPath, Size, MTime, FullHash FROM Entries e WHERE e.IsDir = FALSE AND e.IsSymlink = FALSE{range} LIMIT {MaxCompareFiles + 1}",
-            r => new FileAt(r.GetInt64(0), r.GetString(1)[cut..], r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.NullableString(4)), args);
+        var list = Sql.Query(c, $"SELECT Id, RelPath, Size, MTime, FullHash, {Sql.Identity} FROM Entries e WHERE e.IsDir = FALSE AND e.IsSymlink = FALSE{range} LIMIT {MaxCompareFiles + 1}",
+            r => new FileAt(r.GetInt64(0), r.GetString(1)[cut..], r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.NullableString(4), r.GetString(5)), args);
         if (skip is not null)
         {
             list.RemoveAll(x => x.Path.StartsWith(skip + "/", StringComparison.Ordinal));
@@ -274,18 +331,27 @@ public static class DuplicateEndpoints
         return (capped ? list.GetRange(0, MaxCompareFiles) : list, capped);
     }
 
+    /// <summary>When one folder holds the other, the outer one is compared without the inner one's files.</summary>
+    private static (List<CompareFile> Files, bool Capped) Compare(System.Data.Common.DbConnection c, CompareSide a, CompareSide b)
+    {
+        var (la, capA) = FilesBelow(c, a, Inner(a, b));
+        var (lb, capB) = FilesBelow(c, b, Inner(b, a));
+        return (CompareFolders(la, lb), capA || capB);
+    }
+
     /// <summary>Pairs the files of two folders by relative path.</summary>
     private static List<CompareFile> CompareFolders(List<FileAt> a, List<FileAt> b)
     {
         var byPath = b.ToDictionary(x => x.Path, StringComparer.Ordinal);
         var hashA = HashIndex(a);
         var hashB = HashIndex(b);
+        var (filesA, filesB) = (a.Select(x => x.Identity).ToHashSet(), b.Select(x => x.Identity).ToHashSet());
         var list = new List<CompareFile>(a.Count + b.Count);
         foreach (var x in a)
         {
             if (!byPath.Remove(x.Path, out var y))
             {
-                list.Add(new CompareFile(x.Path, x.Size, "missing", null, null, null, x.Hash is not null, null, null, x.Id, x.MTime, Elsewhere(hashB, x.Hash)));
+                list.Add(new CompareFile(x.Path, x.Size, "missing", null, null, null, x.Hash is not null, null, null, x.Id, x.MTime, Elsewhere(hashB, x.Hash)?.Path, Elsewhere(hashB, x.Hash)?.Id, filesB.Contains(x.Identity)));
                 continue;
             }
 
@@ -293,28 +359,28 @@ public static class DuplicateEndpoints
             var (state, crc) = x.Size != y.Size ? ("differs", (string?)null)
                 : hashed && x.Hash != y.Hash ? ("corrupt", null)
                 : ("matched", hashed ? "match" : "unchecked");
-            list.Add(new CompareFile(x.Path, x.Size, state, y.RelPath, y.Id, y.Size, x.Hash is not null, crc, y.MTime, x.Id, x.MTime, null));
+            list.Add(new CompareFile(x.Path, x.Size, state, y.RelPath, y.Id, y.Size, x.Hash is not null, crc, y.MTime, x.Id, x.MTime, null, Linked: x.Identity == y.Identity));
         }
 
         foreach (var y in byPath.Values)
         {
-            list.Add(new CompareFile(y.Path, y.Size, "extra", y.RelPath, y.Id, y.Size, false, null, y.MTime, null, null, Elsewhere(hashA, y.Hash)));
+            list.Add(new CompareFile(y.Path, y.Size, "extra", y.RelPath, y.Id, y.Size, false, null, y.MTime, null, null, Elsewhere(hashA, y.Hash)?.Path, Elsewhere(hashA, y.Hash)?.Id, filesA.Contains(y.Identity)));
         }
 
         list.Sort((p, q) => string.CompareOrdinal(p.Path, q.Path));
         return list;
     }
 
-    private static Dictionary<string, string> HashIndex(List<FileAt> files)
+    private static Dictionary<string, FileAt> HashIndex(List<FileAt> files)
     {
-        var d = new Dictionary<string, string>(StringComparer.Ordinal);
+        var d = new Dictionary<string, FileAt>(StringComparer.Ordinal);
         foreach (var f in files.Where(f => f.Hash is not null && f.Size > 0).OrderBy(f => f.Path, StringComparer.Ordinal))
         {
-            d.TryAdd(f.Hash!, f.Path);
+            d.TryAdd(f.Hash!, f);
         }
 
         return d;
     }
 
-    private static string? Elsewhere(Dictionary<string, string> other, string? hash) => hash is not null && other.TryGetValue(hash, out var p) ? p : null;
+    private static FileAt? Elsewhere(Dictionary<string, FileAt> other, string? hash) => hash is not null && other.TryGetValue(hash, out var p) ? p : null;
 }

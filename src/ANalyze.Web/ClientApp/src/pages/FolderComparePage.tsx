@@ -3,9 +3,11 @@ import { Link } from 'react-router'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { api } from '../api/client'
 import { FolderCompare, type CompareRow, type CompareText } from '../components/FolderCompare'
+import { FolderDedupeDialog } from '../components/FolderDedupeDialog'
 import { Empty, ErrorBox, Loading, PageTitle, ShareBar, Stat } from '../components/ui'
-import { useUrlParams } from '../hooks/useUrlState'
+import { useUrlOverlay, useUrlParams } from '../hooks/useUrlState'
 import { bytes, count } from '../lib/format'
+import { duplicatesToRemove } from '../lib/folderDedupe'
 
 interface Side {
   id: number
@@ -48,7 +50,7 @@ const FILTERS: CompareText['filters'] = [
 function label(f: CompareRow) {
   switch (f.state) {
     case 'matched':
-      return f.crc === 'match' ? 'same content' : 'same size (not hashed)'
+      return f.linked ? 'hard link (one file)' : f.crc === 'match' ? 'same content' : 'same size (not hashed)'
     case 'missing':
       return 'only in A'
     case 'extra':
@@ -70,6 +72,7 @@ const where = (s: { root?: string; relPath: string }) => `${s.root ?? '?'}/${s.r
  */
 export default function FolderComparePage() {
   const [params, set] = useUrlParams()
+  const dedupe = useUrlOverlay('dedupe')
   const a = Number(params.get('a'))
   const b = Number(params.get('b'))
   const hash = params.get('hash') ?? ''
@@ -100,6 +103,7 @@ export default function FolderComparePage() {
     return s
   }, [files])
   const capped = !!d?.capped
+  const canDedupe = useMemo(() => (['a', 'b'] as const).some((keep) => duplicatesToRemove(files, keep, { moved: true }).files > 0), [files])
   const text = useMemo<CompareText>(
     () => ({
       tree: 'Folders in A and B',
@@ -128,7 +132,7 @@ export default function FolderComparePage() {
   if (!d) return <Empty>These files are no longer indexed.</Empty>
 
   // Another pair of folders: the chosen folder, filter and text belong to the old pair's paths.
-  const go = (patch: { a?: number; b?: number }) => set({ ...patch, dir: null, show: null, q: null })
+  const go = (patch: { a?: number; b?: number }) => set({ ...patch, dir: null, show: null, q: null, dedupe: null })
   const canGoUp = d.a.parentId != null && d.b.parentId != null && d.a.parentId !== d.b.parentId && d.a.parentId !== d.b.id && d.b.parentId !== d.a.id
   const copies = d.copies ?? []
   const pick = (side: 'a' | 'b', value: string) => go({ [side]: Number(value) })
@@ -155,6 +159,14 @@ export default function FolderComparePage() {
               title={canGoUp ? 'Compare the folders one level up on both sides' : 'One of the folders is a root, or both have the same parent'}
             >
               ↑ One level up
+            </button>
+            <button
+              className="btn-primary"
+              disabled={!canDedupe}
+              onClick={() => dedupe.open('1')}
+              title={canDedupe ? 'Keep the files of one folder and remove (or hard-link) their copies in the other' : 'No file is known to have the same content in both folders'}
+            >
+              Dedupe…
             </button>
           </>
         }
@@ -208,6 +220,9 @@ export default function FolderComparePage() {
       </div>
 
       <FolderCompare files={files} text={text} defaultShow="all" />
+      {dedupe.value !== null && (
+        <FolderDedupeDialog files={files} a={{ id: d.a.id, name: where(d.a) }} b={{ id: d.b.id, name: where(d.b) }} dir={params.get('dir') ?? ''} onClose={dedupe.close} />
+      )}
     </>
   )
 }

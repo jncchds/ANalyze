@@ -28,6 +28,9 @@ public sealed record DedupePlanRequest(
     string? PathPrefix,
     long MinSize = 0);
 
+/// <summary>Chosen duplicates: each file to remove (or hard-link) with the copy that is kept, by entry id.</summary>
+public sealed record DedupePairsRequest(string? Name, ActionOp Op, IReadOnlyList<(long Remove, long Keep)> Pairs);
+
 /// <summary>What adding a selection to a plan did: items now in the plan, items added, items they replaced.</summary>
 public sealed record PlanAddResult(int Id, string Name, int Items, int Added, int Replaced);
 
@@ -80,11 +83,20 @@ public sealed class PlanBuilder(IDbContextFactory<AnalyzeDbContext> dbf, RootReg
     /// <summary>Adds duplicates to remove (or hard-link) to a draft plan, like <see cref="AddAsync"/>: a file the plan has gets the new action.</summary>
     public async Task<PlanAddResult> AddDedupeAsync(int planId, DedupePlanRequest req, CancellationToken ct)
     {
-        ValidateDedupe(req);
+        ValidateDedupe(req.Op);
         await using var db = await dbf.CreateDbContextAsync(ct);
         var plan = await LoadDraftAsync(db, planId, ct);
         var items = await BuildDedupeItemsAsync(db, req, ct);
         return await MergeAsync(db, plan, items, [], ct);
+    }
+
+    /// <inheritdoc cref="AddDedupeAsync"/>
+    public async Task<PlanAddResult> AddPairsAsync(int planId, DedupePairsRequest req, CancellationToken ct)
+    {
+        ValidateDedupe(req.Op);
+        await using var db = await dbf.CreateDbContextAsync(ct);
+        var plan = await LoadDraftAsync(db, planId, ct);
+        return await MergeAsync(db, plan, await BuildPairItemsAsync(db, req, ct), [], ct);
     }
 
     private static async Task<ActionPlan> LoadDraftAsync(AnalyzeDbContext db, int planId, CancellationToken ct)
@@ -415,27 +427,40 @@ public sealed class PlanBuilder(IDbContextFactory<AnalyzeDbContext> dbf, RootReg
 
     public async Task<ActionPlan> CreateDedupeAsync(DedupePlanRequest req, CancellationToken ct)
     {
-        ValidateDedupe(req);
+        ValidateDedupe(req.Op);
         await using var db = await dbf.CreateDbContextAsync(ct);
+        var name = string.IsNullOrWhiteSpace(req.Name) ? $"Dedupe: keep {req.Keep.ToString().ToLowerInvariant()}, {req.Op.ToString().ToLowerInvariant()} others" : req.Name.Trim();
+        return await SaveDedupeAsync(db, name, await BuildDedupeItemsAsync(db, req, ct), ct);
+    }
+
+    public async Task<ActionPlan> CreatePairsAsync(DedupePairsRequest req, CancellationToken ct)
+    {
+        ValidateDedupe(req.Op);
+        await using var db = await dbf.CreateDbContextAsync(ct);
+        return await SaveDedupeAsync(db, string.IsNullOrWhiteSpace(req.Name) ? "Dedupe two folders" : req.Name.Trim(), await BuildPairItemsAsync(db, req, ct), ct);
+    }
+
+    private static async Task<ActionPlan> SaveDedupeAsync(AnalyzeDbContext db, string name, List<ActionItem> items, CancellationToken ct)
+    {
         var plan = new ActionPlan
         {
-            Name = string.IsNullOrWhiteSpace(req.Name) ? $"Dedupe: keep {req.Keep.ToString().ToLowerInvariant()}, {req.Op.ToString().ToLowerInvariant()} others" : req.Name.Trim(),
+            Name = name,
             Source = PlanSource.Dedupe,
             Status = PlanStatus.Draft,
             Conflict = ConflictPolicy.Skip,
             CreatedAt = DateTimeOffset.UtcNow,
             UpdatedAt = DateTimeOffset.UtcNow,
         };
-        plan.Items.AddRange(await BuildDedupeItemsAsync(db, req, ct));
+        plan.Items.AddRange(items);
         await MarkInUseAsync(db, plan.Items, ct);
         db.ActionPlans.Add(plan);
         await db.SaveChangesAsync(ct);
         return plan;
     }
 
-    private static void ValidateDedupe(DedupePlanRequest req)
+    private static void ValidateDedupe(ActionOp op)
     {
-        if (req.Op is not (ActionOp.Trash or ActionOp.Delete or ActionOp.Hardlink))
+        if (op is not (ActionOp.Trash or ActionOp.Delete or ActionOp.Hardlink))
         {
             throw new ArgumentException("Dedupe can trash, delete or hard-link copies.");
         }
@@ -453,8 +478,7 @@ public sealed class PlanBuilder(IDbContextFactory<AnalyzeDbContext> dbf, RootReg
             q = q.Where(e => hashes.Contains(e.FullHash!));
         }
 
-        var rows = await q.Select(e => new { e.Id, e.RootId, e.RelPath, e.MTime, e.Size, e.Inode, e.Dev, e.FullHash })
-            .OrderBy(e => e.FullHash).ToListAsync(ct);
+        var rows = await q.OrderBy(e => e.FullHash).Select(e => new DupRow(e.Id, e.RootId, e.RelPath, e.MTime, e.Size, e.Inode, e.Dev, e.FullHash)).ToListAsync(ct);
 
         var items = new List<ActionItem>();
 
@@ -487,32 +511,70 @@ public sealed class PlanBuilder(IDbContextFactory<AnalyzeDbContext> dbf, RootReg
                     continue;
                 }
 
-                var row = group.First(r => r.Id == m.EntryId);
-                var item = new ActionItem
-                {
-                    EntryId = m.EntryId,
-                    RootId = m.RootId,
-                    Op = req.Op,
-                    SourcePath = m.RelPath,
-                    KeepPath = keep.RelPath,
-                    KeepRootId = keep.RootId,
-                    ExpectedSize = row.Size,
-                    ExpectedMTime = row.MTime,
-                    ExpectedHash = group.Key,
-                };
-
-                if (req.Op == ActionOp.Hardlink && (keep.RootId != m.RootId || keepRow.Dev != row.Dev))
-                {
-                    item.Included = false;
-                    item.Warning = "Kept copy is on another filesystem; a hard link is impossible";
-                }
-
-                MarkReadOnly(item);
-                items.Add(item);
+                items.Add(DuplicateItem(req.Op, group.First(r => r.Id == m.EntryId), keepRow));
                 if (items.Count >= MaxItems)
                 {
                     break;
                 }
+            }
+        }
+
+        return items;
+    }
+
+    private sealed record DupRow(long Id, int RootId, string RelPath, long MTime, long Size, long Inode, long Dev, string? FullHash);
+
+    private ActionItem DuplicateItem(ActionOp op, DupRow row, DupRow keep)
+    {
+        var item = new ActionItem
+        {
+            EntryId = row.Id,
+            RootId = row.RootId,
+            Op = op,
+            SourcePath = row.RelPath,
+            KeepPath = keep.RelPath,
+            KeepRootId = keep.RootId,
+            ExpectedSize = row.Size,
+            ExpectedMTime = row.MTime,
+            ExpectedHash = row.FullHash,
+        };
+
+        if (op == ActionOp.Hardlink && (keep.RootId != row.RootId || keep.Dev != row.Dev))
+        {
+            item.Included = false;
+            item.Warning = "Kept copy is on another filesystem; a hard link is impossible";
+        }
+
+        MarkReadOnly(item);
+        return item;
+    }
+
+    /// <summary>One item per pair that still is one: same content hash, not the same file under two names, and the kept file is not removed itself.</summary>
+    private async Task<List<ActionItem>> BuildPairItemsAsync(AnalyzeDbContext db, DedupePairsRequest req, CancellationToken ct)
+    {
+        if (req.Pairs.Count > MaxItems)
+        {
+            throw new ArgumentException($"Too many items (max {MaxItems}).");
+        }
+
+        var rows = new Dictionary<long, DupRow>();
+        foreach (var ids in req.Pairs.SelectMany(p => new[] { p.Remove, p.Keep }).Distinct().Chunk(5000))
+        {
+            foreach (var r in await db.Entries.AsNoTracking().Where(e => ids.Contains(e.Id) && !e.IsDir && !e.IsSymlink && e.FullHash != null && e.Size > 0)
+                .Select(e => new DupRow(e.Id, e.RootId, e.RelPath, e.MTime, e.Size, e.Inode, e.Dev, e.FullHash)).ToListAsync(ct))
+            {
+                rows[r.Id] = r;
+            }
+        }
+
+        var removed = req.Pairs.Select(p => p.Remove).ToHashSet();
+        var items = new List<ActionItem>();
+        foreach (var (remove, kept) in req.Pairs.DistinctBy(p => p.Remove))
+        {
+            if (!removed.Contains(kept) && rows.TryGetValue(remove, out var row) && rows.TryGetValue(kept, out var keep) && row.FullHash == keep.FullHash
+                && (row.Inode == 0 || row.Inode != keep.Inode || row.Dev != keep.Dev))
+            {
+                items.Add(DuplicateItem(req.Op, row, keep));
             }
         }
 

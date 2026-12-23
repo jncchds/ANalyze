@@ -203,6 +203,10 @@ xxHash128. Hashes are cached and recomputed only for changed files. The dedupe w
 shortest-path, deepest-path, or a copy inside preferred folders, and trashes, deletes or **hard-links** the others
 (hard links keep every path working while storing the data once).
 
+**Compare folders → Dedupe…** does this for two whole folders (or a subfolder chosen in the comparison): pick the folder that keeps its files, and
+their copies in the other one are trashed, hard-linked or deleted — also those kept under another name, if you like. Files that differ, exist
+only there or have no content hash yet stay. Like everything else it becomes a plan you review first.
+
 ### Extracted archives
 
 Scans list the files inside zip, rar and 7z archives (from their headers, a small read) and look on every root for

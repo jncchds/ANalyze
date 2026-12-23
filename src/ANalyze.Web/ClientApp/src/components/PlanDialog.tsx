@@ -162,6 +162,21 @@ export function usePlanChoice(enabled = true) {
   return { existing, field }
 }
 
+export type DedupeOp = 'trash' | 'hardlink' | 'delete'
+
+/** What happens to the copies of a duplicate that are not kept. */
+export function DedupeOpField({ op, setOp, label = 'Other copies' }: { op: DedupeOp; setOp: (o: DedupeOp) => void; label?: string }) {
+  return (
+    <Field label={label}>
+      <select className="input" value={op} onChange={(e) => setOp(e.target.value as DedupeOp)}>
+        <option value="trash">Move to trash (undoable)</option>
+        <option value="hardlink">Replace with a hard link to the kept copy (keeps every path, frees the space)</option>
+        <option value="delete">Delete permanently</option>
+      </select>
+    </Field>
+  )
+}
+
 /** Request fields for an action chosen with {@link ActionFields}. */
 export function actionBody(op: ActionOp, destination: string, keep: string | null) {
   return { op, destination: op === 'move' ? destination : op === 'restore' ? (keep ?? undefined) : undefined }

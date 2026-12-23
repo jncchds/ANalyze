@@ -14,6 +14,9 @@ export interface CompareRow extends FileRow {
   sourceId?: number
   sourceMTime?: number
   elsewhere?: string
+  elsewhereId?: number
+  /** Both sides are hard links to one file. */
+  linked?: boolean
 }
 
 export type CompareState = FileRow['state']
@@ -167,7 +170,7 @@ export function FolderCompare({ files, text, defaultShow }: { files: CompareRow[
               <table className="w-full text-sm">
                 <thead className="sticky top-0 bg-surface text-left text-xs text-muted">
                   <tr>
-                    <th className="py-1 pr-2 font-medium">File</th>
+                    <th className="w-full py-1 pr-2 font-medium">File</th>
                     <th className="py-1 pr-2 text-right font-medium">{text.a}</th>
                     <th className="py-1 pr-2 text-right font-medium">{text.b}</th>
                     <th className="py-1 font-medium">Status</th>
@@ -270,7 +273,7 @@ function FileLine({ f, dir, label, onOpen }: { f: CompareRow; dir: string; label
   const inSource = f.state !== 'extra'
   return (
     <tr className="border-t border-line/50 align-top hover:bg-accent-faint/50">
-      <td className="max-w-0 py-1 pr-2">
+      <td className="w-full max-w-0 min-w-32 py-1 pr-2">
         <div className="truncate font-mono text-xs" title={f.target && f.target !== f.path ? `${f.path}\non disk: ${f.target}` : f.path}>
           {folder && <span className="muted">{folder}/</span>}
           {leaf}

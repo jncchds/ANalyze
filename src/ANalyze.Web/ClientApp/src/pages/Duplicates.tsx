@@ -6,7 +6,7 @@ import { api, fileUrl } from '../api/client'
 import type { DedupeKeep } from '../api/types'
 import { EntryDrawer } from '../components/EntryDrawer'
 import { ExtractedArchives } from '../components/ExtractedArchives'
-import { usePlanAdded, usePlanChoice } from '../components/PlanDialog'
+import { DedupeOpField, usePlanAdded, usePlanChoice, type DedupeOp } from '../components/PlanDialog'
 import { Empty, ErrorBox, Field, FilterInput, Loading, Modal, PageTitle, Section, Stat, Tabs } from '../components/ui'
 import { useScope } from '../hooks/useScope'
 import { leaveOverlay, useEntryPreview, useUrlEnum, useUrlNumber, useUrlOverlay, useUrlParam } from '../hooks/useUrlState'
@@ -238,7 +238,7 @@ function DedupeWizard({ hashes, onClose }: { hashes?: string[]; onClose: () => v
   const { existing, field } = usePlanChoice()
   const { rootId } = useScope()
   const [keep, setKeep] = useState<DedupeKeep>('oldest')
-  const [op, setOp] = useState<'trash' | 'delete' | 'hardlink'>('trash')
+  const [op, setOp] = useState<DedupeOp>('trash')
   const [preferred, setPreferred] = useState('')
   const [minSize, setMinSize] = useState(0)
   const create = useMutation({
@@ -278,13 +278,7 @@ function DedupeWizard({ hashes, onClose }: { hashes?: string[]; onClose: () => v
             <textarea className="input font-mono" rows={4} value={preferred} onChange={(e) => setPreferred(e.target.value)} placeholder={'Photos\nMusic/Library'} />
           </Field>
         )}
-        <Field label="Other copies">
-          <select className="input" value={op} onChange={(e) => setOp(e.target.value as typeof op)}>
-            <option value="trash">Move to trash (undoable)</option>
-            <option value="hardlink">Replace with a hard link to the kept copy (keeps every path, frees the space)</option>
-            <option value="delete">Delete permanently</option>
-          </select>
-        </Field>
+        <DedupeOpField op={op} setOp={setOp} />
         {!hashes && (
           <Field label="Only files larger than (MB)">
             <input className="input" type="number" min={0} value={minSize / 1048576} onChange={(e) => setMinSize(Number(e.target.value) * 1048576)} />

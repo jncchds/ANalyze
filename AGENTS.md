@@ -316,7 +316,10 @@ Folder comparison (`DuplicateEndpoints`): `GET /duplicates/compare?a=&b=&hash=` 
 each folder (subtree range, at most 50,000 each, `capped`), paired by relative path — `matched` (same size; `crc` match when both content hashes
 agree, unchecked when one is missing), `corrupt` (same size, other hash), `differs`, `missing` (only in a), `extra` (only in b) — with both entry
 ids and mtimes and `elsewhere` (a path on the other side with the same hash, for one-sided files); when one folder holds the other the outer
-one leaves out the inner subtree; `a`/`b` carry `parentId` (one level up), `copies` the group's files with `hash`. UI `pages/FolderComparePage.tsx`
+one leaves out the inner subtree; `a`/`b` carry `parentId` (one level up), `copies` the group's files with `hash`; `linked` marks two names of one file (hard links).
+`POST /plans/dedupe-folders {keep, remove, op, dir?, moved, planId?}` runs the same comparison and plans the copies in `remove` (`PlanBuilder.CreatePairsAsync` /
+`AddPairsAsync`, items as in any dedupe plan, so both files are hashed again at apply): only pairs with the same content hash, at the same path or with
+`moved` at any path in `keep`, never hard links or empty files. `lib/folderDedupe.ts` mirrors the rule to show the result beforehand (`FolderDedupeDialog`). UI `pages/FolderComparePage.tsx`
 at `/duplicates/compare` (from a duplicate group's "Compare folders" and a similar-folder pair), built on `components/FolderCompare.tsx`, the
 tree + file list shared with `ExtractionPage` (each page passes its words: filters, labels, column headings, footer).
 

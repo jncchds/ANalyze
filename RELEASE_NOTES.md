@@ -6,8 +6,10 @@
 - feat: other orders and further pages of a search come from memory instead of reading the whole index again, and more results load by themselves when you scroll to the end
 - feat: Duplicates opens without waiting for a recount (it follows by itself), also after a restart; pages of a filtered list come from memory, and the next page is fetched when the pointer is on the button
 - feat: a duplicate group shows its first 8 copies and "Show all" for the rest, so small files with thousands of copies no longer slow the page down
+- feat: "Compare folders" can deduplicate the two folders: choose which one keeps its files, and their copies in the other (or in one subfolder) are trashed, hard-linked or deleted through a plan you review; files that differ, exist only there or are not hashed yet stay
 - fix: Duplicates could wait 5 seconds after a scan and still show the old list
 - fix: "Similar folders" could take minutes when one file had thousands of copies
+- fix: file names in "Compare folders" and "Compare with archive" are no longer cut to a few letters
 - fix: the filter boxes on the Search page could appear several times
 - feat: development builds of a branch: the tag `v<VERSION>-dev` publishes the images `latest-dev` and `<VERSION>-dev` and a draft release with the desktop apps
 
