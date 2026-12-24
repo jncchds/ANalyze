@@ -21,7 +21,7 @@ public class FolderDedupeTests
 
     private static async Task<(int Id, Dictionary<string, JsonElement> Items)> PlanAsync(HttpClient http, object body)
     {
-        var res = await http.PostAsJsonAsync("/api/v1/plans/dedupe-folders", body, TestApp.Json);
+        var res = await http.PostAsJsonAsync("/api/v1/duplicates/compare/plan", body, TestApp.Json);
         Assert.True(res.IsSuccessStatusCode, await res.Content.ReadAsStringAsync());
         var id = (await res.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetInt32();
         var plan = await http.GetFromJsonAsync<JsonElement>($"/api/v1/plans/{id}");
@@ -65,15 +65,15 @@ public class FolderDedupeTests
         await app.ScanAsync(http);
         var (keep, copy) = (await FolderAsync(http, "keep"), await FolderAsync(http, "copy"));
 
-        var (id, items) = await PlanAsync(http, new { keep, remove = copy, op = "trash" });
+        var (id, items) = await PlanAsync(http, new { keep, other = copy, op = "trash" });
         Assert.Equal(["copy/same.bin", "copy/sub/deep.bin", "copy/sub/renamed.bin"], items.Keys.Order(StringComparer.Ordinal));
         Assert.Equal("keep/original.bin", items["copy/sub/renamed.bin"].GetProperty("keepPath").GetString());
         Assert.All(items.Values, i => Assert.True(i.GetProperty("included").GetBoolean()));
 
         // The other direction, only renamed files left out, and a subfolder.
-        Assert.Equal(["keep/original.bin", "keep/same.bin", "keep/sub/deep.bin"], (await PlanAsync(http, new { keep = copy, remove = keep, op = "trash" })).Items.Keys.Order(StringComparer.Ordinal));
-        Assert.Equal(["copy/same.bin", "copy/sub/deep.bin"], (await PlanAsync(http, new { keep, remove = copy, op = "trash", moved = false })).Items.Keys.Order(StringComparer.Ordinal));
-        Assert.Equal(["copy/sub/deep.bin", "copy/sub/renamed.bin"], (await PlanAsync(http, new { keep, remove = copy, op = "trash", dir = "sub" })).Items.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(["keep/original.bin", "keep/same.bin", "keep/sub/deep.bin"], (await PlanAsync(http, new { keep = copy, other = keep, op = "trash" })).Items.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(["copy/same.bin", "copy/sub/deep.bin"], (await PlanAsync(http, new { keep, other = copy, op = "trash", moved = false })).Items.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal(["copy/sub/deep.bin", "copy/sub/renamed.bin"], (await PlanAsync(http, new { keep, other = copy, op = "trash", dir = "sub" })).Items.Keys.Order(StringComparer.Ordinal));
 
         // Changed after the scan (same size): the check at apply skips it.
         var before = File.GetLastWriteTimeUtc(Path.Combine(app.Library, "copy/same.bin"));
@@ -108,12 +108,12 @@ public class FolderDedupeTests
         // One folder inside the other: the outer one is taken without the inner one's files.
         File.WriteAllBytes(Path.Combine(app.Library, "copy/deep again.bin"), Bytes(12));
         await app.ScanAsync(http);
-        var (nested, inner) = await PlanAsync(http, new { keep = copy, remove = sub, op = "trash" });
+        var (nested, inner) = await PlanAsync(http, new { keep = copy, other = sub, op = "trash" });
         Assert.Equal("copy/deep again.bin", Assert.Single(inner).Value.GetProperty("keepPath").GetString());
         Assert.Equal("copy/sub/deep.bin", inner.Keys.Single());
 
         // Added to that draft; a file it has already gets the new action.
-        var res = await http.PostAsJsonAsync("/api/v1/plans/dedupe-folders", new { keep, remove = copy, op = "hardlink", planId = nested }, TestApp.Json);
+        var res = await http.PostAsJsonAsync("/api/v1/duplicates/compare/plan", new { keep, other = copy, op = "hardlink", planId = nested }, TestApp.Json);
         Assert.Equal(nested, (await res.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetInt32());
         var merged = await http.GetFromJsonAsync<JsonElement>($"/api/v1/plans/{nested}");
         Assert.Equal(4, merged.GetProperty("page").GetProperty("items").GetArrayLength());
@@ -121,7 +121,7 @@ public class FolderDedupeTests
 
         if (OperatingSystem.IsLinux())
         {
-            var (id, _) = await PlanAsync(http, new { keep, remove = copy, op = "hardlink" });
+            var (id, _) = await PlanAsync(http, new { keep, other = copy, op = "hardlink" });
             (await http.PostAsync($"/api/v1/plans/{id}/apply", null)).EnsureSuccessStatusCode();
             await app.WaitPlanAsync(http, id, "done", "failed");
             Assert.Equal(Infrastructure.Native.LStat(Path.Combine(app.Library, "keep/same.bin")).Inode, Infrastructure.Native.LStat(Path.Combine(app.Library, "copy/same.bin")).Inode);
@@ -129,10 +129,10 @@ public class FolderDedupeTests
             // Now they share storage: nothing left to do, and the comparison says so.
             var cmp = await http.GetFromJsonAsync<JsonElement>($"/api/v1/duplicates/compare?a={keep}&b={copy}");
             Assert.All(cmp.GetProperty("files").EnumerateArray().Where(f => f.GetProperty("path").GetString() is "same.bin" or "linked.bin"), f => Assert.True(f.GetProperty("linked").GetBoolean()));
-            Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync("/api/v1/plans/dedupe-folders", new { keep, remove = copy, op = "trash" }, TestApp.Json)).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync("/api/v1/duplicates/compare/plan", new { keep, other = copy, op = "trash" }, TestApp.Json)).StatusCode);
         }
 
-        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync("/api/v1/plans/dedupe-folders", new { keep, remove = keep, op = "trash" }, TestApp.Json)).StatusCode);
-        Assert.Equal(HttpStatusCode.NotFound, (await http.PostAsJsonAsync("/api/v1/plans/dedupe-folders", new { keep, remove = 999_999, op = "trash" }, TestApp.Json)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsJsonAsync("/api/v1/duplicates/compare/plan", new { keep, other = keep, op = "trash" }, TestApp.Json)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await http.PostAsJsonAsync("/api/v1/duplicates/compare/plan", new { keep, other = 999_999, op = "trash" }, TestApp.Json)).StatusCode);
     }
 }

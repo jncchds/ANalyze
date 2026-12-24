@@ -9,9 +9,10 @@ namespace ANalyze.Web.Endpoints;
 public static class PlanEndpoints
 {
     // PlanId: add to that draft plan instead of creating one. Destination of a restore: where the local file is kept (null = trash).
-    public sealed record FilterPlanBody(SearchFilter Filter, ActionOp Op, string? Destination, ConflictPolicy? Conflict, string? Name, int? TemplateId, int? PlanId);
+    // KeepOverwritten: with the Overwrite policy, where a move keeps the file it overwrites (template, e.g. "{relDir}/~{name}"; null = lost).
+    public sealed record FilterPlanBody(SearchFilter Filter, ActionOp Op, string? Destination, ConflictPolicy? Conflict, string? Name, int? TemplateId, int? PlanId, string? KeepOverwritten = null);
 
-    public sealed record ManualPlanBody(long[] EntryIds, ActionOp Op, string? Destination, ConflictPolicy? Conflict, string? Name, int? TemplateId, int? PlanId);
+    public sealed record ManualPlanBody(long[] EntryIds, ActionOp Op, string? Destination, ConflictPolicy? Conflict, string? Name, int? TemplateId, int? PlanId, string? KeepOverwritten = null);
 
     /// <summary>Every damaged file; any action (restore by default).</summary>
     public sealed record DamagedPlanBody(string? Name, ActionOp? Op, string? Destination, ConflictPolicy? Conflict, int? TemplateId, int? PlanId);
@@ -69,7 +70,8 @@ public static class PlanEndpoints
             var total = await items.CountAsync(ct);
             var page = await items.OrderBy(i => i.SourcePath).Skip(Math.Max(0, offset ?? 0)).Take(Math.Clamp(limit ?? 200, 1, 2000)).ToListAsync(ct);
             var all = db.ActionItems.AsNoTracking().Where(i => i.PlanId == id);
-            var inTrash = all.Where(i => i.Status == ItemStatus.Done && (i.Op == ActionOp.Trash || (i.Op == ActionOp.Restore && i.KeepPath == null)));
+            var inTrash = all.Where(i => i.Status == ItemStatus.Done
+                && (i.Op == ActionOp.Trash || (i.Op == ActionOp.Restore && i.KeepPath == null) || (i.Op == ActionOp.Extract && i.EntryId != null && i.KeepPath == null)));
             var summary = new
             {
                 items = await all.CountAsync(ct),
@@ -80,7 +82,7 @@ public static class PlanEndpoints
                 skipped = await all.CountAsync(i => i.Status == ItemStatus.Skipped, ct),
                 failed = await all.CountAsync(i => i.Status == ItemStatus.Failed, ct),
                 undone = await all.CountAsync(i => i.Status == ItemStatus.Undone, ct),
-                undoable = await all.CountAsync(i => i.Status == ItemStatus.Done && (i.Op == ActionOp.Trash || i.Op == ActionOp.Move || i.Op == ActionOp.Restore), ct),
+                undoable = await all.CountAsync(i => i.Status == ItemStatus.Done && (i.Op == ActionOp.Trash || i.Op == ActionOp.Move || i.Op == ActionOp.Restore || i.Op == ActionOp.Extract), ct),
                 // What this plan's trash holds (0 once emptied); trashPending: queued or being emptied now.
                 trashItems = plan.TrashPurgedAt is null ? await inTrash.CountAsync(ct) : 0,
                 trashBytes = plan.TrashPurgedAt is null ? await inTrash.SumAsync(i => (long?)i.ExpectedSize, ct) ?? 0 : 0,
@@ -96,7 +98,7 @@ public static class PlanEndpoints
         api.MapPost("/plans", async (ManualPlanBody b, PlanBuilder builder, AnalyzeDbContext db, CancellationToken ct) =>
         {
             var (op, dest, conflict) = await FromTemplateAsync(db, b.TemplateId, b.Op, b.Destination, b.Conflict, ct);
-            return await Run(builder, b.PlanId, new ManualPlanRequest(b.Name, op, b.EntryIds, dest, conflict, b.TemplateId is null ? PlanSource.Manual : PlanSource.Template), ct);
+            return await Run(builder, b.PlanId, new ManualPlanRequest(b.Name, op, b.EntryIds, dest, conflict, b.TemplateId is null ? PlanSource.Manual : PlanSource.Template, b.KeepOverwritten), ct);
         });
 
         // Another action for some items of a draft plan: they are planned again from their entries.
@@ -123,7 +125,7 @@ public static class PlanEndpoints
                 return Results.Problem($"The filter matches more than {PlanBuilder.MaxItems} items; narrow it down.", statusCode: 400);
             }
 
-            return await Run(builder, b.PlanId, new ManualPlanRequest(b.Name, op, ids, dest, conflict, PlanSource.Insight), ct);
+            return await Run(builder, b.PlanId, new ManualPlanRequest(b.Name, op, ids, dest, conflict, PlanSource.Insight, b.KeepOverwritten), ct);
         });
 
         api.MapPost("/plans/dedupe", async (DedupePlanBody b, PlanBuilder builder, CancellationToken ct) =>
@@ -238,7 +240,9 @@ public static class PlanEndpoints
                 return Results.Problem("The plan is running", statusCode: 409);
             }
 
-            var hasTrash = plan.TrashPurgedAt is null && await db.ActionItems.AnyAsync(i => i.PlanId == id && (i.Op == ActionOp.Trash || (i.Op == ActionOp.Restore && i.KeepPath == null)) && i.Status == ItemStatus.Done, ct);
+            var hasTrash = plan.TrashPurgedAt is null && await db.ActionItems.AnyAsync(i => i.PlanId == id
+                && (i.Op == ActionOp.Trash || (i.Op == ActionOp.Restore && i.KeepPath == null) || (i.Op == ActionOp.Extract && i.EntryId != null && i.KeepPath == null))
+                && i.Status == ItemStatus.Done, ct);
             if (hasTrash)
             {
                 return Results.Problem("Empty this plan's trash first (or undo it)", statusCode: 409);

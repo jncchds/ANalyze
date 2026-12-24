@@ -7,7 +7,7 @@ import { FolderDedupeDialog } from '../components/FolderDedupeDialog'
 import { Empty, ErrorBox, Loading, PageTitle, ShareBar, Stat } from '../components/ui'
 import { useUrlOverlay, useUrlParams } from '../hooks/useUrlState'
 import { bytes, count } from '../lib/format'
-import { duplicatesToRemove } from '../lib/folderDedupe'
+import { folderPlan } from '../lib/folderDedupe'
 
 interface Side {
   id: number
@@ -103,7 +103,8 @@ export default function FolderComparePage() {
     return s
   }, [files])
   const capped = !!d?.capped
-  const canDedupe = useMemo(() => (['a', 'b'] as const).some((keep) => duplicatesToRemove(files, keep, { moved: true }).files > 0), [files])
+  const sameRoot = !!d && d.a.rootId === d.b.rootId
+  const canDedupe = useMemo(() => !capped && (['a', 'b'] as const).some((keep) => folderPlan(files, keep, { moved: true, merge: sameRoot }).total > 0), [files, capped, sameRoot])
   const text = useMemo<CompareText>(
     () => ({
       tree: 'Folders in A and B',
@@ -164,9 +165,9 @@ export default function FolderComparePage() {
               className="btn-primary"
               disabled={!canDedupe}
               onClick={() => dedupe.open('1')}
-              title={canDedupe ? 'Keep the files of one folder and remove (or hard-link) their copies in the other' : 'No file is known to have the same content in both folders'}
+              title={capped ? 'A folder has more than 50,000 files: compare smaller folders to plan from them' : canDedupe ? 'Keep the files of one folder; remove (or hard-link) their copies in the other, or merge the two' : 'No file is known to have the same content in both folders, and nothing can be moved from one to the other'}
             >
-              Dedupe…
+              Dedupe or merge…
             </button>
           </>
         }
@@ -221,7 +222,7 @@ export default function FolderComparePage() {
 
       <FolderCompare files={files} text={text} defaultShow="all" />
       {dedupe.value !== null && (
-        <FolderDedupeDialog files={files} a={{ id: d.a.id, name: where(d.a) }} b={{ id: d.b.id, name: where(d.b) }} dir={params.get('dir') ?? ''} onClose={dedupe.close} />
+        <FolderDedupeDialog files={files} a={{ id: d.a.id, rootId: d.a.rootId, name: where(d.a) }} b={{ id: d.b.id, rootId: d.b.rootId, name: where(d.b) }} dir={params.get('dir') ?? ''} onClose={dedupe.close} />
       )}
     </>
   )

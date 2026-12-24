@@ -35,7 +35,7 @@
 | 📊 | **Overview** | Totals; size by category, type, extension, age and file size; largest files; "heaviest folders" (by files directly inside, so parents don't drown out the real culprits). |
 | 🗂️ | **Browse** | The folder tree as a sized list or a treemap, with multi-select and integration labels (e.g. Plex titles). Compares each folder with the disk, so files that aren't scanned yet show up too. |
 | 🔎 | **Search** | By name, path, category, type, extension, tag, size, age, folder name, duplicates, hard links, sparse files… Every result set can become a cleanup plan. |
-| 👯 | **Duplicates** | Same size → quick hash → full hash (xxHash128). Hard links are recognized and never counted. *Similar folders* finds folder pairs that share many identical files (copied backups, extracted archives). **Compare folders** sets the folders two copies of a duplicate are in side by side, file by file (same, only in one, other size or content, moved), one level up at a click. |
+| 👯 | **Duplicates** | Same size → quick hash → full hash (xxHash128). Hard links are recognized and never counted. *Similar folders* finds folder pairs that share many identical files (copied backups, extracted archives), with how alike they are ("92% alike"), ranked by shared space or by likeness and filtered down to near copies. **Compare folders** sets the folders two copies of a duplicate are in side by side, file by file (same, only in one, other size or content, moved), one level up at a click; **Dedupe or merge…** then plans removing one folder's copies of what the other has, or merging it into the other (the files only it has move there). |
 | 💡 | **Insights** | Dependency folders (node_modules, venvs…), caches & temp files, incomplete downloads, OS/NAS junk, files named like copies, huge/stale files, empty files and folders, broken symlinks, growth since the previous scan. |
 | 🏷️ | **Categories & rules** | ~35 built-in rules and 19 categories out of the box; edit them or add your own with a live preview of matching files; import/export as JSON. |
 | ✨ | **AI** *(optional)* | Any OpenAI-compatible API (OpenAI, Ollama, LM Studio, vLLM, OpenRouter…) classifies files no rule recognizes and proposes new rules for you to accept. |
@@ -85,7 +85,11 @@ later scans only look at what changed (size, mtime, inode), so they are much fas
 - **Walk first, the rest in the background** — a scan only holds the index to itself while it walks the folders. File
   types, categories, archives, hashes, duplicates and re-verification then run in the background (*Processing* in the
   sidebar), next to integration syncs and the AI, and step aside whenever the next scan or a plan needs the index;
-  they carry on afterwards where they were. **Stop** in the sidebar stops them; the next scan picks the work up again.
+  they carry on afterwards where they were. The **✕** next to *Processing* in the sidebar stops them; the next scan
+  picks the work up again.
+- **Stop any job** — every job in the sidebar's Activity (a scan, processing, a plan being applied, emptying the
+  trash, an integration sync, applying rules, an AI run) has its own **✕**; **Stop all** appears when more than one
+  runs or waits.
 - **Other filesystems** — disks, shares, ZFS datasets or btrfs subvolumes mounted *below* a root are entered unless
   *Descend into other filesystems* is turned off in **Settings → Scanning**. Then they are marked "not scanned" in Browse
   and listed in the activity log, and you choose the ones to enter under *Other filesystems to enter* (e.g.
@@ -188,7 +192,8 @@ To go back to SQLite, remove the two `ANalyze__Database__…` variables (the old
    says which draft plan has the file.
 2. The review page lists every item with its target; untick anything to keep, change an item's action (or the action of
    every item shown), and **Show** opens the file in Browse. Conflicts (destination exists) are resolved by the chosen
-   policy (rename/skip/overwrite); items on read-only roots are excluded.
+   policy (rename/skip/overwrite); with *overwrite* the file being replaced is kept renamed (`{relDir}/~{name}` by
+   default, any path template) unless you choose to lose it, and undo puts it back. Items on read-only roots are excluded.
 3. **Apply** re-checks each item right before it runs: still there, same size and mtime. Duplicate removals also re-hash
    both copies, so a file that changed since the scan is skipped. When one plan both removes a duplicate and trashes the
    copy it keeps, the review warns about both and applying skips whichever comes second, so one copy always stays.
@@ -222,7 +227,12 @@ with every folder it was found extracted to under it, and shows:
   files of the chosen folder with their size in the archive and size and date on disk (click one to open it);
 - **Check against archive**: reads the extracted files and compares each with the CRC32 the archive stores for it, so
   you know the copy is intact without reading the archive; files that differ are listed;
-- plans to remove the archive (complete extractions only) or the extracted copy (only the files that came from the archive).
+- plans to remove the archive (complete extractions only) or the extracted copy (only the files that came from the archive);
+- **Repair from archive…** on the comparison page: extracts the damaged files again (cut short, another size, or another
+  CRC32 once checked) and the missing ones (with any missing folders), into a draft plan for review. Like replacing a
+  damaged file with the backup's copy, the damaged file goes to the trash or is kept (as `~name` by default); each file is
+  checked against the archive's size and CRC32 before it takes its place, and undo removes the created files and puts the
+  damaged ones back. A tar or `.gz` is read once for all the files a plan takes from it.
 
 tar, tar.gz, .gz, .xz, .zst… have no file index: turn on *Also list tar and compressed files* in **Settings → Archives**
 to decompress each one once (CRC32s are computed on the way; there is a size limit). Insights and the Search filter

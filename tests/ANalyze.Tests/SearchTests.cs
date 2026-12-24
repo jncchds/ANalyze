@@ -149,7 +149,7 @@ public class SearchTests
         var pairs = await http.GetFromJsonAsync<JsonElement>("/api/v1/duplicates/folders");
         var same = pairs.EnumerateArray().Where(p => p.GetProperty("a").GetProperty("relPath").GetString()!.StartsWith("same", StringComparison.Ordinal)).ToList();
         Assert.Equal(3, same.Count);
-        Assert.All(same, p => Assert.Equal((144L, 144L * 20_000), (p.GetProperty("sharedFiles").GetInt64(), p.GetProperty("sharedBytes").GetInt64())));
+        Assert.All(same, p => Assert.Equal((12L, 12L * 20_000), (p.GetProperty("sharedFiles").GetInt64(), p.GetProperty("sharedBytes").GetInt64())));
         Assert.Equal(HttpStatusCode.OK, (await http.GetAsync("/api/v1/duplicates?q=none")).StatusCode);
     }
 

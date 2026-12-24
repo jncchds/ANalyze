@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { CompareRow } from '../components/FolderCompare'
-import { duplicatesToRemove } from './folderDedupe'
+import { folderPlan } from './folderDedupe'
 
 const row = (path: string, state: CompareRow['state'], more: Partial<CompareRow> = {}): CompareRow => ({ path, size: 10, state, checkable: true, ...more })
 
@@ -14,17 +14,22 @@ const files = [
   row('x/renamed-b.jpg', 'extra', { elsewhereId: 6, size: 30 }),
 ]
 
-describe('duplicatesToRemove', () => {
+describe('folderPlan', () => {
   it('takes proven copies from the folder that is not kept', () => {
-    expect(duplicatesToRemove(files, 'a', { moved: true })).toEqual({ files: 2, bytes: 40, moved: 1, unproven: 1, stay: 2 })
-    expect(duplicatesToRemove(files, 'b', { moved: true })).toEqual({ files: 2, bytes: 20, moved: 1, unproven: 1, stay: 3 })
+    expect(folderPlan(files, 'a', { moved: true })).toMatchObject({ copies: 2, copyBytes: 40, renamed: 1, moves: 0, unproven: 1, stay: 2 })
+    expect(folderPlan(files, 'b', { moved: true })).toMatchObject({ copies: 2, copyBytes: 20, renamed: 1, moves: 0, unproven: 1, stay: 3 })
   })
 
   it('leaves renamed files on request', () => {
-    expect(duplicatesToRemove(files, 'a', { moved: false })).toEqual({ files: 1, bytes: 10, moved: 0, unproven: 1, stay: 3 })
+    expect(folderPlan(files, 'a', { moved: false })).toMatchObject({ copies: 1, copyBytes: 10, renamed: 0, unproven: 1, stay: 3 })
+  })
+
+  it('moves what only the other folder has when merging', () => {
+    expect(folderPlan(files, 'b', { moved: true, merge: true })).toMatchObject({ copies: 2, moves: 1, moveBytes: 10, total: 3, stay: 2 })
+    expect(folderPlan(files, 'a', { moved: true, merge: true })).toMatchObject({ copies: 2, moves: 0, total: 2 })
   })
 
   it('can be limited to a subfolder', () => {
-    expect(duplicatesToRemove(files, 'b', { moved: true, dir: 'x' })).toEqual({ files: 1, bytes: 10, moved: 0, unproven: 1, stay: 0 })
+    expect(folderPlan(files, 'b', { moved: true, dir: 'x' })).toMatchObject({ copies: 1, copyBytes: 10, unproven: 1, stay: 0 })
   })
 })

@@ -1,3 +1,4 @@
+using ANalyze.Actions;
 using ANalyze.Domain;
 using ANalyze.Infrastructure.Data;
 using ANalyze.Infrastructure.Roots;
@@ -51,11 +52,21 @@ public static class DuplicateEndpoints
             return Sql.Query(c, $"SELECT {MemberColumns} FROM Entries WHERE FullHash = @h AND IsDir = FALSE AND IsSymlink = FALSE ORDER BY MTime, Id LIMIT 1000", r => ReadMember(r, roots).Member, ("@h", hash));
         });
 
-        // Pairs of folders that share many identical files: usually a copied backup or an extracted archive.
-        api.MapGet("/duplicates/folders", async (int? limit, DbSetup database, RootRegistry roots, Caches caches) =>
+        // Pairs of folders that share many identical files: usually a copied backup or an extracted archive. Each side carries its
+        // own files (directly inside, not below) as `ownFiles`/`ownBytes`; `similarity` is the shared bytes over the larger side's, so
+        // 1 means the same files and 0.9 a near copy. sort=similar ranks by it (among the pairs sharing the most bytes), min drops the
+        // pairs below a similarity.
+        api.MapGet("/duplicates/folders", async (int? limit, string? sort, double? min, DbSetup database, RootRegistry roots, Caches caches) =>
         {
-            var n = Math.Clamp(limit ?? 30, 1, 200);
-            return await caches.JsonAsync($"duplicate-folders:{n}", () => Task.FromResult<object>(SimilarFolders(database, roots, n)), fresh: true);
+            var found = await caches.JsonAsync("duplicate-folders", () => Task.FromResult<object>(SimilarFolders(database, roots)), fresh: true);
+            var pairs = found!.Value.EnumerateArray().Where(p => p.GetProperty("similarity").GetDouble() >= (min ?? 0));
+            if (sort == "similar")
+            {
+                // Stable: pairs as alike stay ordered by shared bytes.
+                pairs = pairs.OrderByDescending(p => p.GetProperty("similarity").GetDouble());
+            }
+
+            return pairs.Take(Math.Clamp(limit ?? 30, 1, 200)).ToList();
         });
 
         // Two folders compared file by file, by path below each (the comparison view of extracted archives): usually the parent folders of
@@ -80,63 +91,101 @@ public static class DuplicateEndpoints
             return Results.Ok(new { a = fa, b = fb, files, capped, copies });
         });
 
-        // A dedupe plan from that comparison: the duplicates in one folder go (or become hard links), the other folder keeps its files.
-        // Only files with the same content hash; `moved` includes those at another path in the kept folder, `dir` limits it to a subfolder.
-        api.MapPost("/plans/dedupe-folders", async (FolderDedupeBody b, DbSetup database, RootRegistry roots, ANalyze.Actions.PlanBuilder builder, CancellationToken ct) =>
+        // A plan from a comparison: `keep` keeps its files, their copies in `other` go (or become hard links); `merge` also moves the
+        // files only `other` has into `keep`. See FolderPicks for the rules.
+        api.MapPost("/duplicates/compare/plan", async (FolderPlanBody body, DbSetup database, RootRegistry roots, PlanBuilder builder, CancellationToken ct) =>
         {
-            List<(long, long)> pairs;
-            string name;
+            CompareSide? keep, other;
+            List<FolderPick> picks;
             using (var c = database.Open())
             {
-                var (fa, fb) = (FolderOf(c, b.Keep, roots), FolderOf(c, b.Remove, roots));
-                if (fa is null || fb is null)
+                (keep, other) = (FolderOf(c, body.Keep, roots), FolderOf(c, body.Other, roots));
+                if (keep is null || other is null)
                 {
                     return Results.NotFound();
                 }
 
-                if (fa.Id == fb.Id)
+                if (keep.Id == other.Id)
                 {
-                    return Results.Problem("Both are the same folder.", statusCode: 400);
+                    return Results.Problem("Both sides are the same folder.", statusCode: 400);
                 }
 
-                pairs = Pairs(Compare(c, fa, fb).Files, b.Dir, b.Moved);
-                name = $"Dedupe {Name(fb)}, keep {Name(fa)}";
+                var (files, capped) = Compare(c, keep, other);
+                if (capped)
+                {
+                    return Results.Problem($"A folder has more than {MaxCompareFiles:N0} files: plan from smaller folders.", statusCode: 400);
+                }
+
+                picks = FolderPicks(files, keep, other, body);
             }
 
-            if (pairs.Count == 0)
+            var name = string.IsNullOrWhiteSpace(body.Name) ? $"{(body.Merge ? "Merge" : "Dedupe")} {Name(other)}, keep {Name(keep)}" : body.Name;
+            try
             {
-                return Results.Problem("No files with the same content hash in both folders.", statusCode: 400);
+                var r = await builder.PlanFolderAsync(body.PlanId, name, picks, body.Op, ct);
+                return Results.Ok(new { r.Id, r.Name, r.Items, r.Added, r.Replaced });
             }
-
-            var req = new ANalyze.Actions.DedupePairsRequest(b.Name ?? name, b.Op, pairs);
-            return await PlanEndpoints.Run(b.PlanId, () => builder.CreatePairsAsync(req, ct), id => builder.AddPairsAsync(id, req, ct));
+            catch (ArgumentException e)
+            {
+                return Results.Problem(e.Message, statusCode: 400);
+            }
+            catch (KeyNotFoundException e)
+            {
+                return Results.Problem(e.Message, statusCode: 404);
+            }
+            catch (InvalidOperationException e)
+            {
+                return Results.Problem(e.Message, statusCode: 409);
+            }
         });
     }
 
-    /// <param name="Keep">The folder that keeps its files (entry id).</param>
-    /// <param name="Remove">The folder whose duplicates go.</param>
-    public sealed record FolderDedupeBody(long Keep, long Remove, ActionOp Op, string? Dir, bool Moved = true, string? Name = null, int? PlanId = null);
+    /// <param name="Keep">The folder that keeps its files (entry id; a file stands for its folder).</param>
+    /// <param name="Other">The folder whose copies go.</param>
+    /// <param name="Moved">Also the copies kept under another path.</param>
+    /// <param name="Merge">Also move the files only the other folder has into the kept one, at the same path below it.</param>
+    /// <param name="Dir">Only files in this folder below the two.</param>
+    /// <param name="Paths">Only these files (paths below the folders).</param>
+    public sealed record FolderPlanBody(long Keep, long Other, ActionOp Op = ActionOp.Trash, bool Moved = true, bool Merge = false, string? Dir = null,
+        IReadOnlyList<string>? Paths = null, int? PlanId = null, string? Name = null);
 
     private static string Name(CompareSide s) => $"{s.Root}/{s.RelPath}".TrimEnd('/');
 
-    /// <summary>The files of b to remove, each with a's file that is kept (comparison of the kept folder a with b).</summary>
-    private static List<(long Remove, long Keep)> Pairs(List<CompareFile> files, string? dir, bool moved)
+    /// <summary>
+    /// What a plan does with the other folder's files (the comparison has the kept folder as a, the other as b; the UI counts by the
+    /// same rules, lib/folderDedupe.ts): one whose content the kept folder has, at the same path or elsewhere, is removed; with merge one
+    /// that is nowhere in the kept folder moves there. Hard links to the kept file and empty files have nothing to save.
+    /// </summary>
+    private static List<FolderPick> FolderPicks(List<CompareFile> files, CompareSide keep, CompareSide other, FolderPlanBody body)
     {
-        var below = string.IsNullOrEmpty(dir?.Trim('/')) ? "" : dir.Trim('/') + "/";
-        var pairs = new List<(long, long)>();
-        foreach (var f in files.Where(f => f.EntryId is not null && !f.Linked && f.Size > 0 && f.Path.StartsWith(below, StringComparison.Ordinal)))
+        var below = string.IsNullOrEmpty(body.Dir?.Trim('/')) ? "" : body.Dir.Trim('/') + "/";
+        var only = body.Paths is { } p ? p.ToHashSet(StringComparer.Ordinal) : null;
+        var picks = new List<FolderPick>();
+        foreach (var f in files)
         {
-            if (f is { State: "matched", Crc: "match", SourceId: { } same })
+            if (f.EntryId is not { } id || f.Linked || !f.Path.StartsWith(below, StringComparison.Ordinal) || only?.Contains(f.Path) == false)
             {
-                pairs.Add((f.EntryId!.Value, same));
+                continue;
             }
-            else if (moved && f is { State: "extra", ElsewhereId: { } other })
+
+            if (f is { State: "matched", Crc: "match", Size: > 0, SourceId: { } same })
             {
-                pairs.Add((f.EntryId!.Value, other));
+                picks.Add(new FolderPick(id, same, null));
+            }
+            else if (f is { State: "extra", ElsewhereId: { } elsewhere })
+            {
+                if (body.Moved)
+                {
+                    picks.Add(new FolderPick(id, elsewhere, null));
+                }
+            }
+            else if (f.State == "extra" && body.Merge && keep.RootId == other.RootId)
+            {
+                picks.Add(new FolderPick(id, null, keep.RelPath.Length == 0 ? f.Path : keep.RelPath + "/" + f.Path));
             }
         }
 
-        return pairs;
+        return picks;
     }
 
     /// <summary>A set of identical files; the hash as a number, because there can be hundreds of thousands in memory.</summary>
@@ -229,53 +278,86 @@ public static class DuplicateEndpoints
     /// <summary>Copies of one content paired with each other at most: pairs grow with the square, and a file found everywhere says little about two folders.</summary>
     private const int MaxPaired = 200;
 
-    private static List<object> SimilarFolders(DbSetup database, RootRegistry roots, int limit)
+    /// <summary>Folder pairs kept (the ones sharing the most bytes), for sorting and filtering by similarity.</summary>
+    private const int MaxPairs = 1000;
+
+    private static List<object> SimilarFolders(DbSetup database, RootRegistry roots)
     {
         using var c = database.Open();
         // Paired here rather than by a self-join, which looks up every copy once per copy, all over the disk.
-        var copies = new Dictionary<UInt128, List<(long Folder, long Size, long Inode, long Dev)>>();
-        Sql.Query(c, $"SELECT FullHash, ParentId, Size, Inode, Dev FROM Entries{c.NotIndexed()} WHERE FullHash IN ({Sql.RepeatedHashes}) AND IsDir = FALSE AND Size > 0 AND ParentId IS NOT NULL", r =>
+        var copies = new Dictionary<UInt128, (long Size, int Seen, Dictionary<long, List<(long, long)>> Folders)>();
+        Sql.Query(c, $"SELECT FullHash, ParentId, Size, Inode, Dev, Id FROM Entries{c.NotIndexed()} WHERE FullHash IN ({Sql.RepeatedHashes}) AND IsDir = FALSE AND Size > 0 AND ParentId IS NOT NULL", r =>
         {
             var hash = UInt128.Parse(r.GetString(0), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
-            if (!copies.TryGetValue(hash, out var list))
+            var found = copies.TryGetValue(hash, out var known) ? known : (r.GetInt64(2), 0, []);
+            if (found.Seen < MaxPaired)
             {
-                copies[hash] = list = [];
-            }
+                var folder = r.GetInt64(1);
+                if (!found.Folders.TryGetValue(folder, out var list))
+                {
+                    found.Folders[folder] = list = [];
+                }
 
-            if (list.Count < MaxPaired)
-            {
-                list.Add((r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4)));
+                // A file without an inode number is its own identity.
+                var inode = r.GetInt64(3);
+                list.Add(inode == 0 ? (-1, -r.GetInt64(5)) : (r.GetInt64(4), inode));
+                copies[hash] = (found.Size, found.Seen + 1, found.Folders);
             }
 
             return false;
         });
         var pairs = new Dictionary<(long A, long B), (long Files, long Bytes)>();
-        foreach (var list in copies.Values)
+        foreach (var (size, _, byFolder) in copies.Values)
         {
-            for (var i = 0; i < list.Count; i++)
+            var folders = byFolder.ToList();
+            for (var i = 0; i < folders.Count; i++)
             {
-                for (var k = i + 1; k < list.Count; k++)
+                for (var k = i + 1; k < folders.Count; k++)
                 {
-                    var (x, y) = (list[i], list[k]);
-                    if (x.Folder == y.Folder || (x.Inode != 0 && x.Inode == y.Inode && x.Dev == y.Dev))
+                    var (x, y) = (folders[i], folders[k]);
+                    // Each file once, however many copies the other folder holds; hard links between the two are one file already.
+                    var shared = Math.Min(x.Value.Count(f => !y.Value.Contains(f)), y.Value.Count(f => !x.Value.Contains(f)));
+                    if (shared == 0)
                     {
                         continue;
                     }
 
-                    ref var p = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(pairs, (Math.Min(x.Folder, y.Folder), Math.Max(x.Folder, y.Folder)), out _);
-                    p = (p.Files + 1, p.Bytes + x.Size);
+                    ref var p = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(pairs, (Math.Min(x.Key, y.Key), Math.Max(x.Key, y.Key)), out _);
+                    p = (p.Files + shared, p.Bytes + (shared * size));
                 }
             }
         }
 
-        var rows = pairs.OrderByDescending(p => p.Value.Bytes).ThenBy(p => p.Key).Take(limit).Select(p => (p.Key.A, p.Key.B, p.Value.Files, p.Value.Bytes)).ToList();
-        var ids = rows.SelectMany(r => new[] { r.A, r.B }).Distinct().ToList();
-        var info = ids.Count == 0 ? [] : Sql.Query(c, $"SELECT Id, RootId, RelPath, FileCount, TotalSize FROM Entries WHERE Id IN ({string.Join(",", ids)})",
-            r => (Id: r.GetInt64(0), RootId: r.GetInt32(1), RelPath: r.GetString(2), Files: r.GetInt64(3), Size: r.GetInt64(4))).ToDictionary(x => x.Id);
-        object Dir(long id) => info.TryGetValue(id, out var d)
-            ? new { id, d.RootId, root = roots.Get(d.RootId)?.Name, d.RelPath, d.Files, d.Size }
-            : new { id, RootId = 0, root = (string?)null, RelPath = "?", Files = 0L, Size = 0L };
-        return [.. rows.Select(r => new { a = Dir(r.A), b = Dir(r.B), sharedFiles = r.Files, sharedBytes = r.Bytes })];
+        var rows = pairs.OrderByDescending(p => p.Value.Bytes).ThenBy(p => p.Key).Take(MaxPairs).Select(p => (p.Key.A, p.Key.B, p.Value.Files, p.Value.Bytes)).ToList();
+        var info = new Dictionary<long, (long Id, int RootId, string RelPath, long Files, long Size)>();
+        var own = new Dictionary<long, (long Files, long Bytes)>();
+        foreach (var chunk in rows.SelectMany(r => new[] { r.A, r.B }).Distinct().Chunk(500))
+        {
+            var list = string.Join(",", chunk);
+            foreach (var d in Sql.Query(c, $"SELECT Id, RootId, RelPath, FileCount, TotalSize FROM Entries WHERE Id IN ({list})",
+                r => (Id: r.GetInt64(0), RootId: r.GetInt32(1), RelPath: r.GetString(2), Files: r.GetInt64(3), Size: r.GetInt64(4))))
+            {
+                info[d.Id] = d;
+            }
+
+            foreach (var o in Sql.Query(c, $"SELECT ParentId, COUNT(*), COALESCE(SUM(Size), 0) FROM Entries WHERE ParentId IN ({list}) AND IsDir = FALSE AND IsSymlink = FALSE GROUP BY ParentId",
+                r => (Id: r.GetInt64(0), Files: r.GetInt64(1), Bytes: r.GetInt64(2))))
+            {
+                own[o.Id] = (o.Files, o.Bytes);
+            }
+        }
+
+        object Dir(long id)
+        {
+            var (ownFiles, ownBytes) = own.GetValueOrDefault(id);
+            return info.TryGetValue(id, out var d)
+                ? new { id, d.RootId, root = roots.Get(d.RootId)?.Name, d.RelPath, d.Files, d.Size, ownFiles, ownBytes }
+                : new { id, RootId = 0, root = (string?)null, RelPath = "?", Files = 0L, Size = 0L, ownFiles, ownBytes };
+        }
+
+        double Similarity(long a, long b, long shared) =>
+            Math.Round(Math.Min(1, (double)shared / Math.Max(1, Math.Max(own.GetValueOrDefault(a).Bytes, own.GetValueOrDefault(b).Bytes))), 4);
+        return [.. rows.Select(r => new { a = Dir(r.A), b = Dir(r.B), sharedFiles = r.Files, sharedBytes = r.Bytes, similarity = Similarity(r.A, r.B, r.Bytes) })];
     }
 
     /// <summary>A folder of a comparison: <see cref="ParentId"/> for going one level up, <see cref="Files"/> and <see cref="Size"/> of its whole subtree.</summary>
