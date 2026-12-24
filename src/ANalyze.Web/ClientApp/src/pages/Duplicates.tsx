@@ -110,7 +110,7 @@ export default function Duplicates() {
         Duplicates
       </PageTitle>
       <div className="mb-4 grid grid-cols-2 gap-3 md:grid-cols-3">
-        <Stat label="Wasted space" value={bytes(d?.wasted)} tone="amber" />
+        <Stat label="Wasted space" value={bytes(d?.wasted)} tone="amber" hint={rootId ? 'by copies in this root' : undefined} />
         <Stat label="Duplicate groups" value={count(d?.total)} />
       </div>
       <Tabs
@@ -154,7 +154,9 @@ export default function Duplicates() {
                   <div className="mb-2 flex flex-wrap items-center gap-2 text-sm">
                     <span className="font-semibold">{g.copies} copies</span>
                     <span className="muted">· {bytes(g.size)} each</span>
-                    <span className="pill-amber">{bytes(g.wasted)} wasted</span>
+                    <span className="pill-amber" title={rootId ? 'What removing the copies in this root frees; one copy always stays, here or in another root' : 'All copies but one'}>
+                      {bytes(g.wasted)} wasted
+                    </span>
                     <span className="flex-1" />
                     {g.compare && (
                       <Link

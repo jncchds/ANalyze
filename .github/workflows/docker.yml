@@ -72,14 +72,39 @@ jobs:
           npm ci
           npm run typecheck
           npm run lint
+          npm test
 
       - name: Run tests
+        run: dotnet test tests/ANalyze.Tests/ANalyze.Tests.csproj --configuration Release
+
+  # The same tests with the index in PostgreSQL (one database per test app).
+  test-postgres:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.x"
+
+      - name: Run tests on PostgreSQL
+        env:
+          ANALYZE_TEST_POSTGRES: Host=127.0.0.1;Username=postgres;Password=test
         run: dotnet test tests/ANalyze.Tests/ANalyze.Tests.csproj --configuration Release
 
   # One native build per platform, no QEMU: under emulation the arm64 runtime stage's apt-get could not resolve
   # ports.ubuntu.com. Each build pushes its image by digest only; docker-merge then tags both as one multi-platform image.
   docker:
-    needs: [version, test]
+    needs: [version, test, test-postgres]
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
@@ -198,7 +223,7 @@ jobs:
 
   # Electron desktop apps with the server bundled (self-contained .NET). Unsigned: macOS and Windows warn on first start.
   desktop:
-    needs: test
+    needs: [test, test-postgres]
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false

@@ -13,6 +13,7 @@ public static class DuplicateEndpoints
     public sealed record Member(long Id, int RootId, string RootName, string RelPath, long MTime, int NLink, string Identity);
 
     /// <param name="Members">The oldest ones (of a large group: any); <paramref name="Copies"/> or more names exist.</param>
+    /// <param name="Wasted">What removing copies in the scope (the chosen root or folder; everywhere without one) frees, one copy staying somewhere.</param>
     /// <param name="Compare">Two copies in different folders, for comparing these.</param>
     public sealed record Group(string Hash, long Size, int Copies, long Wasted, List<Member> Members, bool More, long[]? Compare);
 
@@ -37,13 +38,13 @@ public static class DuplicateEndpoints
             {
                 "size" => all.OrderByDescending(g => g.Size).ThenBy(g => g.Hash),
                 "copies" => all.OrderByDescending(g => g.Copies).ThenByDescending(g => g.Size).ThenBy(g => g.Hash),
-                _ => all.OrderByDescending(g => (g.Copies - 1) * g.Size).ThenBy(g => g.Hash),
+                _ => all.OrderByDescending(g => g.Wasted).ThenBy(g => g.Hash),
             };
             var page = ordered.Skip(Math.Max(0, offset ?? 0)).Take(Math.Clamp(limit ?? 50, 1, 500)).ToList();
             using var c = database.Open();
-            var groups = ReadGroups(c, page, Math.Clamp(members ?? 200, 1, 1000), roots);
+            var groups = ReadGroups(c, page, Math.Clamp(members ?? 200, 1, 1000), rootId, path, roots);
             // `updating`: the list may still hold groups a job has just resolved; "refreshed" follows.
-            return new { groups, total = (long)all.Length, wasted = all.Sum(g => (g.Copies - 1) * g.Size), updating = !filtered && caches.IsRefreshing(key) };
+            return new { groups, total = (long)all.Length, wasted = all.Sum(g => g.Wasted), updating = !filtered && caches.IsRefreshing(key) };
         });
 
         // Every copy of one group.
@@ -227,7 +228,14 @@ public static class DuplicateEndpoints
     }
 
     /// <summary>A set of identical files; the hash as a number, because there can be hundreds of thousands in memory.</summary>
-    private readonly record struct Found(UInt128 Hash, long Size, int Copies);
+    /// <param name="Outside">Copies with a name outside the scope: removing files in the scope does not free these.</param>
+    private readonly record struct Found(UInt128 Hash, long Size, int Copies, int Outside)
+    {
+        public long Wasted => WastedBy(Size, Copies, Outside);
+    }
+
+    /// <summary>One copy always stays: one outside the scope when there is any, else one of the scope's own.</summary>
+    private static long WastedBy(long size, int copies, int outside) => (copies - Math.Max(1, outside)) * size;
 
     private const string MemberColumns = $"Id, RootId, RelPath, MTime, NLink, {Sql.Identity}, FullHash, Size, ParentId";
 
@@ -238,9 +246,11 @@ public static class DuplicateEndpoints
     /// The groups with their files as of now: one that lost its copies since the groups were found is left out. Of a group with more
     /// copies than are shown only some are read; it may have many thousands.
     /// </summary>
-    private static List<Group> ReadGroups(System.Data.Common.DbConnection c, List<Found> found, int shown, RootRegistry roots)
+    private static List<Group> ReadGroups(System.Data.Common.DbConnection c, List<Found> found, int shown, int? rootId, string? path, RootRegistry roots)
     {
         var most = Math.Max(shown, Probe);
+        var folder = path?.Trim('/') is { Length: > 0 } p ? p + "/" : "";
+        bool Outside(Member m) => rootId is { } root && (m.RootId != root || !m.RelPath.StartsWith(folder, StringComparison.Ordinal));
         var small = found.Where(f => f.Copies <= most).Select(f => f.Hash.ToString("x32")).ToList();
         var rows = small.Count == 0 ? [] : Sql.Query(c, $"""
             SELECT {MemberColumns} FROM Entries
@@ -269,8 +279,9 @@ public static class DuplicateEndpoints
             }
 
             var size = g.Max(m => m.Size);
+            var outside = large ? f.Outside : g.Where(m => Outside(m.Member)).Select(m => m.Member.Identity).Distinct().Count();
             var other = g.FirstOrDefault(m => m.Folder != g[0].Folder).Member;
-            groups.Add(new Group(hash, size, copies, (copies - 1) * size, [.. g.Take(shown).Select(m => m.Member)], large || g.Count > shown, other is null ? null : [g[0].Member.Id, other.Id]));
+            groups.Add(new Group(hash, size, copies, WastedBy(size, copies, outside), [.. g.Take(shown).Select(m => m.Member)], large || g.Count > shown, other is null ? null : [g[0].Member.Id, other.Id]));
         }
 
         return groups;
@@ -283,6 +294,7 @@ public static class DuplicateEndpoints
         using var stop = c.InterruptOn(ct);
         var (scope, args) = Sql.ScopeOf(rootId, path, "s");
         var filter = scope;
+        var outside = scope.Length == 0 ? "0" : $"COUNT(DISTINCT CASE WHEN NOT (TRUE{scope.Replace("s.", "", StringComparison.Ordinal)}) THEN {Sql.Identity} END)";
         if (!string.IsNullOrWhiteSpace(name))
         {
             filter += $" AND s.Name {c.Like()} @q ESCAPE '\\'";
@@ -302,10 +314,10 @@ public static class DuplicateEndpoints
         try
         {
             return [.. Sql.Query(c, $"""
-            SELECT FullHash, MAX(Size), COUNT(DISTINCT {Sql.Identity}) FROM {from}
+            SELECT FullHash, MAX(Size), COUNT(DISTINCT {Sql.Identity}), {outside} FROM {from}
             WHERE {repeated}{inScope} AND IsDir = FALSE AND IsSymlink = FALSE
             GROUP BY FullHash HAVING COUNT(DISTINCT {Sql.Identity}) > 1
-            """, r => new Found(UInt128.Parse(r.GetString(0), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture), r.GetInt64(1), r.GetInt32(2)), args)];
+            """, r => new Found(UInt128.Parse(r.GetString(0), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture), r.GetInt64(1), r.GetInt32(2), r.GetInt32(3)), args)];
         }
         catch (System.Data.Common.DbException e) when (ct.IsCancellationRequested)
         {

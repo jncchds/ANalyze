@@ -43,6 +43,8 @@ SQLite (WAL) in /data/analyze.db   — or —   PostgreSQL (ANalyze__Database__P
   - Subtree queries use the unique index `(RootId, RelPath)` with the range `RelPath >= 'p/' AND RelPath < 'p0'` (`'0'` follows `'/'`).
     Never use `LIKE 'p/%'` for this — it cannot use the index.
 - **DirSizeHistory** — `(ScanId, EntryId)` sizes of directories up to `HistoryDepth` after each full scan → growth view and pinned deltas.
+  `SizeHistory.Thin` runs after each snapshot, per root: every scan of the last 7 days stays, then the last of each day, after 90 days the last
+  of each week; the newest two always stay, and at most 100 scans go per run.
 - **Categories**, **Rules** (`Condition` and `Tags` stored as JSON), **ActionTemplates**.
 - **ActionPlans** / **ActionItems** — every change to disk. `ActionPlans.UpdatedAt`: when items were last added, changed, included or left out. Items remember what they expect (size, mtime, hash) and where things went (`UndoPath`).
 - **AiResults** (cache by content hash or path+size+mtime; unapplied rows = review queue), **AiRuleSuggestions**.
@@ -347,6 +349,8 @@ for the comparison page `pages/ExtractionPage.tsx` at `/duplicates/archives/{id}
 check) and `POST /archives/extractions/plan {ids, remove: archive|extracted, op}` (archives only for complete extractions; "extracted" = only
 the matched files, never the rest of the folder). `SearchFilter.Extracted` (any/complete/verified/partial) needs `ArchiveExtractions` passed
 to `Apply`; insights `extracted-verified`, `extracted`, `extracted-partial`. UI: Duplicates → Extracted archives (`components/ExtractedArchives.tsx`).
+`GET /duplicates`: `wasted` (total and per group) is what the scope (`rootId`, `path`) can free: copies wholly inside it, less one when no copy is outside.
+`GET /roots` gives each root's `disk` (`MountTable`: ZFS pool, device or share, else device number), so the UI adds up free space once per disk (`lib/disks.ts`).
 Folder comparison (`DuplicateEndpoints`): `GET /duplicates/compare?a=&b=&hash=` (entry ids, a file standing for its folder): every non-symlink file below
 each folder (subtree range, at most 50,000 each, `capped`), paired by relative path — `matched` (same size; `crc` match when both content hashes
 agree, unchecked when one is missing), `corrupt` (same size, other hash), `differs`, `missing` (only in a), `extra` (only in b) — with both entry
@@ -545,6 +549,9 @@ server (asks first when a job is running). Links to other origins open in the de
 
 Platform notes: paths stay `/`-separated in `Entries.RelPath` on every OS; `RootRegistry.IsUnder` uses the platform separator (case-insensitive on
 Windows). Hard links remain Linux-only; elsewhere `Native` falls back to managed APIs (no inode/device, so duplicate identity uses row ids).
+
+CI tests (`.github/workflows/docker.yml`): job `test` checks the UI (types, lint, vitest) and runs the suite on SQLite, `test-postgres` runs it on
+PostgreSQL 17; images and desktop apps are built only when both pass.
 
 CI (`.github/workflows/docker.yml`, job `desktop`): Linux x64+arm64 (AppImage, tar.gz), macOS arm64 (dmg, zip, ad-hoc signed), Windows x64 and
 arm64 (one job each, so each gets its own NSIS installer and zip; arm64 is cross-built on the x64 runner) on every non-PR build, uploaded as artifacts named `ANalyze-*` (the release job downloads only those: the run also

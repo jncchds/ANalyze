@@ -8,6 +8,7 @@ import { EntryDrawer } from '../components/EntryDrawer'
 import { Empty, ErrorBox, Loading, PageTitle, Section, Stat } from '../components/ui'
 import { useScope } from '../hooks/useScope'
 import { useEntryPreview } from '../hooks/useUrlState'
+import { freeSpace } from '../lib/disks'
 import { bytes, count, kindIcon, kindLabel } from '../lib/format'
 
 interface OverviewData {
@@ -34,6 +35,7 @@ export default function Overview() {
   if (q.error) return <ErrorBox error={q.error} />
   const d = q.data!
   const root = roots.data?.find((r) => r.id === rootId)
+  const space = freeSpace(root ? [root] : (roots.data ?? []))
   const neverScanned = (roots.data ?? []).every((r) => !r.lastScanAt)
   const r = summary.data?.reclaimable
   const reclaim = r && r.duplicates.bytes + r.categories.reduce((s, c) => s + c.bytes, 0)
@@ -63,8 +65,8 @@ export default function Overview() {
         <Stat label="Reclaimable" value={reclaim === undefined ? '…' : bytes(reclaim)} tone="amber" hint={<Link to="/insights" className="link">See insights →</Link>} />
         <Stat
           label="Free space"
-          value={root?.diskFree !== undefined ? bytes(root.diskFree) : bytes(roots.data?.[0]?.diskFree)}
-          hint={root?.diskTotal ? `of ${bytes(root.diskTotal)}` : roots.data?.[0]?.diskTotal ? `of ${bytes(roots.data[0].diskTotal)}` : undefined}
+          value={bytes(space?.free)}
+          hint={space && (space.total !== undefined ? `of ${bytes(space.total)}` : `on ${space.disks} disk${space.disks === 1 ? '' : 's'}`)}
         />
       </div>
 
