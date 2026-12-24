@@ -82,7 +82,7 @@ public sealed class PlanExecutor(
         plan.Message = null;
         await db.SaveChangesAsync(ct);
 
-        var writable = items.Select(i => i.RootId).Distinct().ToDictionary(r => r, roots.IsWritable);
+        var writable = items.Select(i => i.RootId).Concat(items.Select(i => i.TargetRootId).OfType<int>()).Distinct().ToDictionary(r => r, roots.IsWritable);
         long done = 0, bytes = 0, failed = 0, skipped = 0;
         var rescan = new HashSet<(int Root, string Dir)>();
         // Files whose content an item replaced: the backup comparison re-checks them (IHashListener).
@@ -134,30 +134,35 @@ public sealed class PlanExecutor(
             Report(JobStates.Running, item.SourcePath);
             try
             {
-                if (!writable[item.RootId])
+                if (!writable[item.RootId] || (item.TargetRootId is { } target && !writable[target]))
                 {
                     throw new SkipException("Root is read-only");
                 }
 
                 if (job.Undo)
                 {
-                    Undo(item, conn, rescan, replaced);
+                    await UndoAsync(item, conn, rescan, replaced, ct);
                     item.Status = ItemStatus.Undone;
                 }
                 else
                 {
-                    if (PlanBuilder.Removes(item) && item.KeepPath is null && (relied.Contains((item.RootId, item.SourcePath)) || (item.IsDir && relied.Any(k => PlanBuilder.Covers(item, k.Root, k.Path)))))
+                    // A copy that keeps yet another copy of the same content may go; anything else a removal relied on stays.
+                    if (PlanBuilder.Removes(item) && (item.KeepPath is null || item.ExpectedHash is null) && (relied.Contains((item.RootId, item.SourcePath)) || (item.IsDir && relied.Any(k => PlanBuilder.Covers(item, k.Root, k.Path)))))
                     {
-                        throw new SkipException("Kept copy of a duplicate this plan removed");
+                        throw new SkipException("The kept copy of something this plan removed");
                     }
 
                     if (item.Op == ActionOp.Extract)
                     {
                         await ExtractAsync(plan, item, conn, rescan, replaced, extractor, ct);
                     }
+                    else if (item.Op == ActionOp.Restore && item.EntryId is null)
+                    {
+                        await CreateFromBackupAsync(plan, item, conn, rescan, ct);
+                    }
                     else
                     {
-                        await ApplyAsync(plan, item, conn, rescan, replaced, ct);
+                        await ApplyAsync(plan, item, conn, rescan, replaced, relied, ct);
                     }
 
                     item.Status = ItemStatus.Done;
@@ -209,7 +214,7 @@ public sealed class PlanExecutor(
         plan.Message = $"{done - failed - skipped} done, {skipped} skipped, {failed} failed" + (cancelled ? " (cancelled)" : "");
         await db.SaveChangesAsync(CancellationToken.None);
         extractor.Dispose();
-        foreach (var r in items.Where(i => i.Op == ActionOp.Extract).Select(i => i.RootId).Distinct())
+        foreach (var r in items.Where(i => i.Op == ActionOp.Extract || (i.Op == ActionOp.Restore && i.EntryId is null)).Select(i => i.RootId).Distinct())
         {
             DropExtractTmp(r, plan.Id);
         }
@@ -246,7 +251,8 @@ public sealed class PlanExecutor(
         Report(cancelled ? JobStates.Cancelled : JobStates.Completed, message: plan.Message);
     }
 
-    private async Task ApplyAsync(ActionPlan plan, ActionItem item, System.Data.Common.DbConnection conn, HashSet<(int, string)> rescan, List<long> replaced, CancellationToken ct)
+    private async Task ApplyAsync(ActionPlan plan, ActionItem item, System.Data.Common.DbConnection conn, HashSet<(int, string)> rescan, List<long> replaced,
+        HashSet<(int Root, string Path)> relied, CancellationToken ct)
     {
         var root = roots.Require(item.RootId);
         var src = RootRegistry.Combine(root.Path, item.SourcePath);
@@ -266,9 +272,19 @@ public sealed class PlanExecutor(
             throw new SkipException("Source changed since the plan was made");
         }
 
+        List<(int, string)> backing = [];
         if (item.ExpectedHash is not null)
         {
             await VerifyDuplicateAsync(plan, item, src, ct);
+        }
+        else if (PlanBuilder.Removes(item) && item.ArchiveId is not null)
+        {
+            // Added once the item is applied: a failed removal relied on nothing.
+            backing = await CheckArchiveAsync(plan, item, src, st, conn, ct);
+        }
+        else if (PlanBuilder.Removes(item) && item.KeepPath is { } version && !File.Exists(RootRegistry.Combine(roots.Require(item.KeepRootId ?? item.RootId).Path, version)))
+        {
+            throw new SkipException("The version to keep is gone");
         }
 
         switch (item.Op)
@@ -299,8 +315,9 @@ public sealed class PlanExecutor(
             case ActionOp.Move:
             {
                 var target = item.TargetPath ?? throw new SkipException("No destination");
-                var dest = RootRegistry.Combine(root.Path, target);
-                var overwrite = plan.Conflict == ConflictPolicy.Overwrite;
+                var toRoot = item.TargetRootId is { } tr ? roots.Require(tr) : root;
+                var dest = RootRegistry.Combine(toRoot.Path, target);
+                var overwrite = item.ReplaceTarget || plan.Conflict == ConflictPolicy.Overwrite;
                 if (Path.Exists(dest))
                 {
                     if (!overwrite)
@@ -314,26 +331,36 @@ public sealed class PlanExecutor(
                     }
                 }
 
-                // With a kept path, the file being overwritten is set aside there first (undo puts it back).
+                // The file being replaced is set aside first — where the plan says, or in the trash — so undo can put it back.
                 string? aside = null;
-                if (item.KeepPath is { } keep && File.Exists(dest))
+                if ((item.KeepPath is not null || item.ReplaceTarget) && File.Exists(dest))
                 {
-                    aside = RootRegistry.Combine(root.Path, keep);
+                    aside = item.KeepPath is { } keep ? RootRegistry.Combine(toRoot.Path, keep) : RootRegistry.TrashPath(toRoot.Path, plan.Id, target);
                     if (Path.Exists(aside))
                     {
-                        throw new SkipException($"{keep} exists already: the overwritten file cannot be kept there");
+                        throw new SkipException(item.KeepPath is null ? "The trash of this plan already holds a file at that path" : $"{item.KeepPath} exists already: the overwritten file cannot be kept there");
                     }
 
                     Native.CreateDirectoryLikeParent(Path.GetDirectoryName(aside)!);
                     MovePath(dest, aside, isDir: false, overwrite: false);
-                    DropIndexed(conn, item.RootId, target);
-                    rescan.Add((item.RootId, IndexedAncestor(conn, item.RootId, ParentOf(keep))));
+                    DropIndexed(conn, toRoot.Id, target);
+                    if (item.KeepPath is { } movedTo)
+                    {
+                        rescan.Add((toRoot.Id, IndexedAncestor(conn, toRoot.Id, ParentOf(movedTo))));
+                    }
                 }
 
                 Native.CreateDirectoryLikeParent(Path.GetDirectoryName(dest)!);
                 try
                 {
-                    MovePath(src, dest, item.IsDir, overwrite);
+                    if (toRoot.Id == root.Id)
+                    {
+                        MovePath(src, dest, item.IsDir, overwrite);
+                    }
+                    else
+                    {
+                        await MoveAcrossAsync(src, dest, item.IsDir, ct);
+                    }
                 }
                 catch when (aside is not null)
                 {
@@ -345,11 +372,11 @@ public sealed class PlanExecutor(
                 if (aside is null)
                 {
                     // Nothing was set aside (the destination was free): undo has nothing to put back.
-                    item.KeepPath = null;
+                    (item.KeepPath, item.ReplaceTarget) = (null, false);
                 }
 
                 RemoveFromIndex(conn, item);
-                rescan.Add((item.RootId, ParentOf(target)));
+                rescan.Add((toRoot.Id, IndexedAncestor(conn, toRoot.Id, ParentOf(target))));
                 break;
             }
 
@@ -395,6 +422,98 @@ public sealed class PlanExecutor(
                 break;
             }
         }
+
+        relied.UnionWith(backing);
+    }
+
+    /// <summary>
+    /// Whether what makes a removal safe is still there (<see cref="ActionItem.ArchiveId"/>): the archive an extracted file came from, the
+    /// extracted files of the archive being removed, or the archive that holds everything of it. Returns the files it relies on.
+    /// </summary>
+    private async Task<List<(int Root, string Path)>> CheckArchiveAsync(ActionPlan plan, ActionItem item, string src, FileStat st, System.Data.Common.DbConnection conn, CancellationToken ct)
+    {
+        var id = item.ArchiveId!.Value;
+        if (id == item.EntryId)
+        {
+            var members = ExtractionMatcher.LoadMembers(conn, id);
+            foreach (var (rootId, basePath, strip, bad) in ExtractionsOf(conn, id))
+            {
+                if (roots.Get(rootId) is not { } r || bad > 0 || members.Count == 0)
+                {
+                    continue;
+                }
+
+                var files = ExtractionMatcher.Compare(conn, members, rootId, basePath, strip);
+                if (files.All(m => m.Target is not null && Native.LStat(RootRegistry.Combine(r.Path, m.Target)) is { Exists: true, IsRegular: true } f && f.Size == m.Size))
+                {
+                    return [.. files.Select(m => (rootId, m.Target!))];
+                }
+            }
+
+            throw new SkipException("Not every file of the archive is extracted (any more)");
+        }
+
+        var archive = ArchiveOf(conn, id) ?? throw new SkipException("The archive that holds this is no longer indexed");
+        var archiveRoot = roots.Get(archive.RootId) ?? throw new SkipException("The archive's root is gone");
+        var listing = ListingOf(conn, id) ?? throw new SkipException("The archive that holds this is not listed (any more)");
+        var now = Native.LStat(RootRegistry.Combine(archiveRoot.Path, archive.RelPath));
+        if (!now.Exists || now.Size != listing.Size || now.MTime != listing.MTime)
+        {
+            throw new SkipException("The archive that holds this is gone or changed");
+        }
+
+        if (item.TargetPath is { } path)
+        {
+            var member = MemberOf(conn, id, path) ?? throw new SkipException("The archive does not hold this file");
+            if (listing.Bad.Contains(path))
+            {
+                throw new SkipException("The archive's copy of this file is damaged");
+            }
+
+            if (member.Size != st.Size)
+            {
+                throw new SkipException("The archive holds another size of this file");
+            }
+
+            if (member.Crc is { } crc && plan.VerifyHashes && settings.Current.VerifyHashBeforeDelete && await Hashing.Crc32Async(src, null, ct) != crc)
+            {
+                throw new SkipException("The archive holds other content than this file (CRC32)");
+            }
+
+            return [];
+        }
+
+        if (listing.Bad.Count > 0 || !ArchiveContents.Holds(ExtractionMatcher.LoadMembers(conn, id), ExtractionMatcher.LoadMembers(conn, item.EntryId!.Value)))
+        {
+            throw new SkipException("The other archive does not hold every file of this one");
+        }
+
+        return [];
+    }
+
+    /// <summary>The places an archive is completely extracted to, the checked ones first; Bad counts files a check found different.</summary>
+    private static List<(int RootId, string Base, string Strip, int Bad)> ExtractionsOf(System.Data.Common.DbConnection conn, long archiveId)
+    {
+        using var q = conn.CreateCommand();
+        q.CommandText = "SELECT RootId, BaseRelPath, Strip, VerifiedBad FROM ArchiveExtractions WHERE ArchiveId = @a AND State = 0 ORDER BY VerifiedOk DESC, Id";
+        q.Parameters.AddWithValue("@a", archiveId);
+        using var r = q.ExecuteReader();
+        var list = new List<(int, string, string, int)>();
+        while (r.Read())
+        {
+            list.Add((r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetInt32(3)));
+        }
+
+        return list;
+    }
+
+    private static (long Size, long MTime, HashSet<string> Bad)? ListingOf(System.Data.Common.DbConnection conn, long archiveId)
+    {
+        using var q = conn.CreateCommand();
+        q.CommandText = "SELECT Size, MTime, BadMemberPaths FROM ArchiveListings WHERE EntryId = @a AND Error IS NULL";
+        q.Parameters.AddWithValue("@a", archiveId);
+        using var r = q.ExecuteReader();
+        return r.Read() ? (r.GetInt64(0), r.GetInt64(1), r.IsDBNull(2) ? [] : System.Text.Json.JsonSerializer.Deserialize<HashSet<string>>(r.GetString(2)) ?? []) : null;
     }
 
     /// <summary>
@@ -428,34 +547,7 @@ public sealed class PlanExecutor(
         var tmp = Path.Combine(Path.GetDirectoryName(src)!, $".{Path.GetFileName(src)}.analyze-restore-{Guid.NewGuid():N}");
         try
         {
-            string hash;
-            long written = 0;
-            await using (var input = await source.OpenAsync(id, ct))
-            await using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.Asynchronous))
-            {
-                var h = new System.IO.Hashing.XxHash128();
-                var buf = new byte[1 << 20];
-                int n;
-                while ((n = await input.ReadAsync(buf, ct)) > 0)
-                {
-                    h.Append(buf.AsSpan(0, n));
-                    await output.WriteAsync(buf.AsMemory(0, n), ct);
-                    written += n;
-                }
-
-                await output.FlushAsync(ct);
-                hash = Convert.ToHexStringLower(h.GetCurrentHash());
-            }
-
-            if (written != copy.Size)
-            {
-                throw new SkipException($"The backup's copy has {written:N0} bytes, not {copy.Size:N0} as at the last comparison: compare the backup again");
-            }
-
-            if (copy.Hash is not null && copy.Hash != hash)
-            {
-                throw new SkipException("The downloaded copy does not match the backup's content hash");
-            }
+            var hash = await DownloadAsync(await source.OpenAsync(id, ct), tmp, copy, ct);
 
             // Like the file it replaces.
             if (st.Uid >= 0)
@@ -495,14 +587,106 @@ public sealed class PlanExecutor(
         }
         finally
         {
-            try
+            DeleteQuietly(tmp);
+        }
+    }
+
+    /// <summary>Writes the backup's copy to a new file and checks it: size, and content hash when the backup has one. Returns its content hash.</summary>
+    private static async Task<string> DownloadAsync(Stream source, string tmp, BackupCopy copy, CancellationToken ct)
+    {
+        var h = new System.IO.Hashing.XxHash128();
+        long written = 0;
+        await using (source)
+        await using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.Asynchronous))
+        {
+            var buf = new byte[1 << 20];
+            int n;
+            while ((n = await source.ReadAsync(buf, ct)) > 0)
             {
-                File.Delete(tmp);
+                h.Append(buf.AsSpan(0, n));
+                await output.WriteAsync(buf.AsMemory(0, n), ct);
+                written += n;
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+
+            await output.FlushAsync(ct);
+        }
+
+        if (written != copy.Size)
+        {
+            throw new SkipException($"The backup's copy has {written:N0} bytes, not {copy.Size:N0} as at the last comparison: compare the backup again");
+        }
+
+        var hash = Convert.ToHexStringLower(h.GetCurrentHash());
+        return copy.Hash is null || copy.Hash == hash ? hash : throw new SkipException("The downloaded copy does not match the backup's content hash");
+    }
+
+    /// <summary>Creates a file only the backup has, with any missing folders; undo deletes it again (<see cref="UndoCreated"/>).</summary>
+    private async Task CreateFromBackupAsync(ActionPlan plan, ActionItem item, System.Data.Common.DbConnection conn, HashSet<(int, string)> rescan, CancellationToken ct)
+    {
+        var root = roots.Require(item.RootId);
+        var dest = RootRegistry.Combine(root.Path, item.SourcePath);
+        if (Path.Exists(dest))
+        {
+            throw new SkipException("Something is at that path now");
+        }
+
+        IBackupSource? source = null;
+        BackupCopy? copy = null;
+        foreach (var b in backups)
+        {
+            if ((await b.FindMissingAsync([(item.RootId, item.SourcePath)], ct)).Values.FirstOrDefault() is { } c)
             {
-                // best effort
+                (source, copy) = (b, c);
+                break;
             }
+        }
+
+        if (source is null || copy is null)
+        {
+            throw new SkipException("The backup does not have this file (any more)");
+        }
+
+        var tmp = ExtractTmp(root.Path, plan.Id);
+        try
+        {
+            var hash = await DownloadAsync(await source.OpenMissingAsync(item.RootId, item.SourcePath, ct), tmp, copy, ct);
+            PlaceCreated(item, root.Path, tmp, dest, hash, null);
+            rescan.Add((item.RootId, IndexedAncestor(conn, item.RootId, ParentOf(item.SourcePath))));
+        }
+        finally
+        {
+            DeleteQuietly(tmp);
+        }
+    }
+
+    /// <summary>Puts a checked temporary file where none was, with its folder's owner, and notes what undo compares before deleting it.</summary>
+    private static void PlaceCreated(ActionItem item, string rootPath, string tmp, string dest, string hash, DateTime? modified)
+    {
+        var dir = Path.GetDirectoryName(dest)!;
+        RootRegistry.RequireInside(rootPath, dir);
+        Native.CreateDirectoryLikeParent(dir);
+        var parent = Native.LStat(dir);
+        Native.SetOwner(tmp, parent.Uid, parent.Gid);
+        if (modified is { } m && m.Year > 1980)
+        {
+            File.SetLastWriteTimeUtc(tmp, m.Kind == DateTimeKind.Local ? m.ToUniversalTime() : DateTime.SpecifyKind(m, DateTimeKind.Utc));
+        }
+
+        File.Move(tmp, dest);
+        var made = Native.LStat(dest);
+        (item.ExpectedSize, item.ExpectedMTime, item.ExpectedHash) = (made.Size, made.MTime, hash);
+        item.UndoPath = item.SourcePath;
+    }
+
+    private static void DeleteQuietly(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // best effort
         }
     }
 
@@ -575,7 +759,7 @@ public sealed class PlanExecutor(
 
             if (member.Crc is { } crc && crc != x.Crc)
             {
-                throw new SkipException("The extracted file does not match the archive's CRC32: the archive itself may be damaged");
+                throw new SkipException("The created file does not match the archive's CRC32: the archive itself may be damaged");
             }
 
             if (item.EntryId is { } id)
@@ -622,48 +806,28 @@ public sealed class PlanExecutor(
                 return;
             }
 
-            var dir = Path.GetDirectoryName(dest)!;
-            Native.CreateDirectoryLikeParent(dir);
-            var parent = Native.LStat(dir);
-            Native.SetOwner(tmp, parent.Uid, parent.Gid);
-            if (x.Modified is { } m && m.Year > 1980)
-            {
-                File.SetLastWriteTimeUtc(tmp, m.Kind == DateTimeKind.Local ? m.ToUniversalTime() : DateTime.SpecifyKind(m, DateTimeKind.Utc));
-            }
-
-            File.Move(tmp, dest);
-            var made = Native.LStat(dest);
-            // What undo checks before deleting the file again.
-            (item.ExpectedSize, item.ExpectedMTime, item.ExpectedHash) = (made.Size, made.MTime, x.Hash);
-            item.UndoPath = item.SourcePath;
+            PlaceCreated(item, root.Path, tmp, dest, x.Hash, x.Modified);
             rescan.Add((item.RootId, IndexedAncestor(conn, item.RootId, ParentOf(item.SourcePath))));
         }
         finally
         {
-            try
-            {
-                File.Delete(tmp);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                // best effort
-            }
+            DeleteQuietly(tmp);
         }
     }
 
-    /// <summary>Deletes a file a plan extracted where none was, unless it was changed since; folders left empty go too.</summary>
+    /// <summary>Deletes a file a plan created where none was (extracted, or from the backup), unless it was changed since; folders left empty go too.</summary>
     private static void UndoCreated(ActionItem item, string rootPath, System.Data.Common.DbConnection conn)
     {
         var path = RootRegistry.Combine(rootPath, item.SourcePath);
         var st = Native.LStat(path);
         if (!st.Exists)
         {
-            throw new SkipException("The extracted file is gone already");
+            throw new SkipException("The created file is gone already");
         }
 
         if (!st.IsRegular || st.Size != item.ExpectedSize || st.MTime != item.ExpectedMTime)
         {
-            throw new SkipException("The extracted file was changed since; it is left as it is");
+            throw new SkipException("The created file was changed since; it is left as it is");
         }
 
         File.Delete(path);
@@ -777,7 +941,7 @@ public sealed class PlanExecutor(
         }
     }
 
-    private void Undo(ActionItem item, System.Data.Common.DbConnection conn, HashSet<(int, string)> rescan, List<long> replaced)
+    private async Task UndoAsync(ActionItem item, System.Data.Common.DbConnection conn, HashSet<(int, string)> rescan, List<long> replaced, CancellationToken ct)
     {
         var root = roots.Require(item.RootId);
         if (item.UndoPath is null)
@@ -785,13 +949,14 @@ public sealed class PlanExecutor(
             throw new SkipException("Nothing to undo");
         }
 
-        if (item.Op == ActionOp.Extract && item.EntryId is null)
+        if (item.Op is ActionOp.Extract or ActionOp.Restore && item.EntryId is null)
         {
             UndoCreated(item, root.Path, conn);
             return;
         }
 
-        var from = RootRegistry.Combine(root.Path, item.UndoPath);
+        var toRoot = item.TargetRootId is { } tr ? roots.Require(tr) : root;
+        var from = RootRegistry.Combine(toRoot.Path, item.UndoPath);
         var to = RootRegistry.Combine(root.Path, item.SourcePath);
         if (!Path.Exists(from))
         {
@@ -811,31 +976,47 @@ public sealed class PlanExecutor(
         }
 
         Native.CreateDirectoryLikeParent(Path.GetDirectoryName(to)!);
-        MovePath(from, to, Directory.Exists(from), overwrite: false);
-        var pruned = PruneEmptyParents(Path.GetDirectoryName(from)!, root.Path);
-        rescan.Add((item.RootId, ParentOf(item.SourcePath)));
-        if (item.Op == ActionOp.Move)
+        if (toRoot.Id == root.Id)
         {
-            // The moved copy is gone from the target: drop it (or the folders the move created) from the index directly.
-            DropIndexed(conn, item.RootId, pruned is null ? item.UndoPath : Path.GetRelativePath(root.Path, pruned).Replace('\\', '/'));
-            if (item.KeepPath is { } keep)
-            {
-                // The file the move overwrote goes back to its place.
-                var kept = RootRegistry.Combine(root.Path, keep);
-                if (!File.Exists(kept))
-                {
-                    // The move itself is undone; only the old file cannot come back.
-                    log.LogWarning("Undo of plan {Plan}: the overwritten file kept as {Keep} is gone; {Target} stays empty", item.PlanId, keep, item.UndoPath);
-                    return;
-                }
-
-                Native.CreateDirectoryLikeParent(Path.GetDirectoryName(from)!);
-                MovePath(kept, from, isDir: false, overwrite: false);
-                var prunedKeep = PruneEmptyParents(Path.GetDirectoryName(kept)!, root.Path);
-                DropIndexed(conn, item.RootId, prunedKeep is null ? keep : Path.GetRelativePath(root.Path, prunedKeep).Replace('\\', '/'));
-                rescan.Add((item.RootId, IndexedAncestor(conn, item.RootId, ParentOf(item.UndoPath))));
-            }
+            MovePath(from, to, Directory.Exists(from), overwrite: false);
         }
+        else
+        {
+            await MoveAcrossAsync(from, to, Directory.Exists(from), ct);
+        }
+
+        var pruned = PruneEmptyParents(Path.GetDirectoryName(from)!, toRoot.Path);
+        rescan.Add((item.RootId, IndexedAncestor(conn, item.RootId, ParentOf(item.SourcePath))));
+        if (item.Op != ActionOp.Move)
+        {
+            return;
+        }
+
+        // The moved copy is gone from the target: drop it (or the folders the move created) from the index directly.
+        DropIndexed(conn, toRoot.Id, pruned is null ? item.UndoPath : Path.GetRelativePath(toRoot.Path, pruned).Replace('\\', '/'));
+        if (item.KeepPath is null && !item.ReplaceTarget)
+        {
+            return;
+        }
+
+        // The file the move replaced goes back to its place.
+        var kept = item.KeepPath is { } keep ? RootRegistry.Combine(toRoot.Path, keep) : RootRegistry.TrashPath(toRoot.Path, item.PlanId, item.UndoPath);
+        if (!File.Exists(kept))
+        {
+            // The move itself is undone; only the old file cannot come back.
+            log.LogWarning("Undo of plan {Plan}: the replaced file ({Keep}) is gone; {Target} stays empty", item.PlanId, item.KeepPath ?? "in the trash", item.UndoPath);
+            return;
+        }
+
+        Native.CreateDirectoryLikeParent(Path.GetDirectoryName(from)!);
+        MovePath(kept, from, isDir: false, overwrite: false);
+        var prunedKeep = PruneEmptyParents(Path.GetDirectoryName(kept)!, toRoot.Path);
+        if (item.KeepPath is not null)
+        {
+            DropIndexed(conn, toRoot.Id, prunedKeep is null ? item.KeepPath : Path.GetRelativePath(toRoot.Path, prunedKeep).Replace('\\', '/'));
+        }
+
+        rescan.Add((toRoot.Id, IndexedAncestor(conn, toRoot.Id, ParentOf(item.UndoPath))));
     }
 
     /// <summary>Removes a path that is gone from disk (and everything under it) from the index.</summary>
@@ -914,6 +1095,66 @@ public sealed class PlanExecutor(
         {
             CopyDirectory(src, dest);
             Directory.Delete(src, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Moves a file to another root, usually another filesystem: copied to a temporary name there, checked, given its place, and only then
+    /// deleted here, so an interrupted copy never looks like the file.
+    /// </summary>
+    private static async Task MoveAcrossAsync(string src, string dest, bool isDir, CancellationToken ct)
+    {
+        if (isDir)
+        {
+            throw new SkipException("Folders are moved within one root only");
+        }
+
+        var st = Native.LStat(src);
+        if (st.Dev == Native.LStat(Path.GetDirectoryName(dest)!).Dev)
+        {
+            MovePath(src, dest, isDir: false, overwrite: false);
+            return;
+        }
+
+        var tmp = Path.Combine(Path.GetDirectoryName(dest)!, $".{Path.GetFileName(dest)}.analyze-move-{Guid.NewGuid():N}");
+        try
+        {
+            string written;
+            await using (var input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            await using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.Asynchronous))
+            {
+                var h = new System.IO.Hashing.XxHash128();
+                var buf = new byte[1 << 20];
+                int n;
+                while ((n = await input.ReadAsync(buf, ct)) > 0)
+                {
+                    h.Append(buf.AsSpan(0, n));
+                    await output.WriteAsync(buf.AsMemory(0, n), ct);
+                }
+
+                output.Flush(flushToDisk: true);
+                written = Convert.ToHexStringLower(h.GetCurrentHash());
+            }
+
+            var after = Native.LStat(src);
+            if (after.Size != st.Size || after.MTime != st.MTime || await Hashing.FullHashAsync(tmp, null, ct) != written)
+            {
+                throw new SkipException("The file changed while it was copied, or the copy is not the same");
+            }
+
+            Native.SetOwner(tmp, st.Uid, st.Gid);
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(tmp, File.GetUnixFileMode(src));
+            }
+
+            File.SetLastWriteTimeUtc(tmp, File.GetLastWriteTimeUtc(src));
+            File.Move(tmp, dest);
+            File.Delete(src);
+        }
+        finally
+        {
+            DeleteQuietly(tmp);
         }
     }
 

@@ -25,13 +25,7 @@ public static class FileEndpoints
                 return Results.NotFound();
             }
 
-            var type = e.Mime ?? (ContentTypes.TryGetContentType(e.Name, out var t) ? t : "application/octet-stream");
-            // Never let the browser render active content from the analyzed drive in our origin.
-            if (download != true && type is "text/html" or "image/svg+xml" or "application/xhtml+xml" or "text/javascript")
-            {
-                type = "text/plain";
-            }
-
+            var type = SafeType(e.Mime ?? (ContentTypes.TryGetContentType(e.Name, out var t) ? t : "application/octet-stream"), download == true);
             return Results.File(path, type, download == true ? e.Name : null, enableRangeProcessing: true,
                 lastModified: DateTimeOffset.FromUnixTimeSeconds(e.MTime));
         });
@@ -88,6 +82,10 @@ public static class FileEndpoints
             return e is null || path is null ? Results.NotFound() : Results.Ok(await Task.Run(() => PreviewService.ReadMetadata(path, e.Kind), ct));
         });
     }
+
+    /// <summary>Never lets the browser render active content from the analyzed drive in our origin.</summary>
+    internal static string SafeType(string type, bool download) =>
+        !download && type is "text/html" or "image/svg+xml" or "application/xhtml+xml" or "text/javascript" or "application/javascript" or "text/xml" or "application/xml" ? "text/plain" : type;
 
     private static IResult Thumb(HttpContext http, string? file)
     {

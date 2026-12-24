@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { Link } from 'react-router'
+import { Link, useNavigate } from 'react-router'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
 import { api } from '../../api/client'
 import { BarList } from '../../components/bars'
 import { EntryDrawer } from '../../components/EntryDrawer'
 import { PathText } from '../../components/PathText'
-import { PlanDialog } from '../../components/PlanDialog'
-import { ConfirmButton, Empty, ErrorBox, FilterInput, Loading, PageTitle, Section, ShareBar, Stat, Tabs } from '../../components/ui'
+import { PlanDialog, usePlanAdded, usePlanChoice } from '../../components/PlanDialog'
+import { ConfirmButton, Empty, ErrorBox, FilterInput, Loading, Modal, PageTitle, Section, ShareBar, Stat, Tabs } from '../../components/ui'
 import { useLocate } from '../../hooks/useLocate'
-import { useEntryPreview, useUrlEnum, useUrlNumber, useUrlOverlay, useUrlParam, useUrlParams } from '../../hooks/useUrlState'
+import { leaveOverlay, useEntryPreview, useUrlEnum, useUrlNumber, useUrlOverlay, useUrlParam, useUrlParams } from '../../hooks/useUrlState'
 import { ago, bytes, count, pct } from '../../lib/format'
 import { hashCheckText, type HashCheck } from '../../lib/hashCheck'
 import { ComparePanel } from './ComparePanel'
@@ -114,9 +114,9 @@ interface FileRow {
   hashCheck: HashCheck
 }
 
-type Tab = 'folders' | FileState
+type Tab = 'folders' | 'extras' | FileState
 
-const TABS: Tab[] = ['folders', ...FILE_STATES.map((x) => x.id)]
+const TABS: Tab[] = ['folders', 'extras', ...FILE_STATES.map((x) => x.id)]
 
 const inTarget = (t: Target, f: { rootId: number; path: string }) =>
   t.rootId === f.rootId && (!t.relPath || f.path === t.relPath || f.path.startsWith(t.relPath + '/'))
@@ -269,10 +269,13 @@ export default function BackupPage() {
         tabs={[
           { id: 'folders', label: 'Folders' },
           ...FILE_STATES.filter((x) => by(x.id).files > 0).map((x) => ({ id: x.id as Tab, label: `${x.label} (${count(by(x.id).files)})` })),
+          { id: 'extras' as Tab, label: 'Only on the backup' },
         ]}
       />
       {tab === 'folders' ? (
         <Folders targets={shownTargets ?? []} threshold={threshold} />
+      ) : tab === 'extras' ? (
+        <Extras />
       ) : (
         <Files key={tab} state={tab} />
       )}
@@ -438,6 +441,9 @@ type OpenFile = (id: number, list: number[]) => void
 
 function FileList({ state, rootId, path, direct, q, onOpen }: { state?: FileState; rootId?: number; path?: string; direct?: boolean; q?: string; onOpen: OpenFile }) {
   const [pages, setPages] = useState(1)
+  const [ticked, setTicked] = useState<ReadonlySet<number>>(new Set())
+  const [planning, setPlanning] = useState(false)
+  const send = useSend()
   // The open "What happened?" comparison, in the URL so Back closes it.
   const [explainParam, setExplainParam] = useUrlNumber('explain', -1)
   const explain = explainParam < 0 ? null : explainParam
@@ -451,12 +457,50 @@ function FileList({ state, rootId, path, direct, q, onOpen }: { state?: FileStat
   if (r.isLoading) return <Loading />
   if (r.error) return <ErrorBox error={r.error} />
   if (!r.data?.items.length) return <Empty>No files.</Empty>
+  const chosen = r.data.items.filter((f) => ticked.has(f.entryId))
+  const lacking = chosen.filter((f) => f.parentSize === undefined || f.parentSize === null)
+  const restorable = chosen.filter((f) => f.state === 'corrupt').length > 0
   return (
     <>
+      <div className="flex min-h-9 flex-wrap items-center gap-2 py-1 text-xs">
+        <label className="flex items-center gap-2 muted">
+          <input
+            type="checkbox"
+            className="accent-accent"
+            checked={chosen.length === r.data.items.length}
+            onChange={(e) => setTicked(new Set(e.target.checked ? r.data!.items.map((f) => f.entryId) : []))}
+          />
+          {chosen.length ? `${count(chosen.length)} selected · ${bytes(chosen.reduce((n, f) => n + f.size, 0))}` : 'Select all shown'}
+        </label>
+        <span className="flex-1" />
+        {lacking.length > 0 && (
+          <button className="btn-secondary px-2.5 py-1 text-xs" disabled={send.isPending} onClick={() => send.mutate({ entryIds: lacking.map((f) => f.entryId) })} title={`Copy these files to ${parentName}`}>
+            Send {count(lacking.length)} to the backup
+          </button>
+        )}
+        {chosen.length > 0 && (
+          <button className="btn-secondary px-2.5 py-1 text-xs" onClick={() => setPlanning(true)}>
+            Plan an action…
+          </button>
+        )}
+      </div>
+      {send.isSuccess && <p className="pb-1 text-xs muted">Sending {count(send.data.queued)} files — progress is shown in the sidebar.</p>}
+      {send.error && <ErrorBox error={send.error} />}
+      {planning && (
+        <PlanDialog
+          open
+          onClose={() => setPlanning(false)}
+          entryIds={chosen.map((f) => f.entryId)}
+          count={chosen.length}
+          size={chosen.reduce((n, f) => n + f.size, 0)}
+          defaultOp={restorable ? 'restore' : 'trash'}
+        />
+      )}
       <div className="divide-y divide-line/60">
         {r.data.items.map((f) => (
           <div key={f.id}>
             <div className="flex items-center gap-2">
+              <input type="checkbox" className="accent-accent" checked={ticked.has(f.entryId)} onChange={(e) => setTicked(toggled(ticked, f.entryId, e.target.checked))} aria-label={`Select ${f.relPath}`} />
               <button className="flex min-w-0 flex-1 items-center gap-3 px-1 py-1.5 text-left text-sm hover:bg-accent-faint" onClick={() => onOpen(f.entryId, r.data!.items.map((x) => x.entryId))}>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate" title={f.parentPath}>
@@ -494,12 +538,129 @@ function FileList({ state, rootId, path, direct, q, onOpen }: { state?: FileStat
   )
 }
 
+interface ExtraRow {
+  id: number
+  rootId: number
+  relPath: string
+  parentPath?: string
+  size: number
+}
+
+/** Files only the backup has — deleted or renamed here since — which a plan can bring back. */
+function Extras() {
+  const [q, setQ] = useUrlParam('q')
+  const [pages, setPages] = useState(1)
+  const [ticked, setTicked] = useState<ReadonlySet<number>>(new Set())
+  const [target, setTarget] = useState(false)
+  const r = useQuery({
+    queryKey: ['parent', 'extras', q, pages],
+    queryFn: () => api<{ total: number; totalSize: number; items: ExtraRow[] }>('/integrations/parent/extras', { query: { q, limit: 200 * pages } }),
+    placeholderData: keepPreviousData,
+  })
+  const items = r.data?.items ?? []
+  const chosen = items.filter((f) => ticked.has(f.id))
+  return (
+    <>
+      <p className="mb-3 text-sm muted">On the backup, in a backed-up folder, but not here: deleted, moved or renamed here since it was backed up. Listed at the last comparison.</p>
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <FilterInput className="input max-w-xs" placeholder="Path…" value={q} onChange={(v) => setQ(v, { replace: true })} />
+        {r.data && (
+          <span className="text-sm muted">
+            {count(r.data.total)} files · {bytes(r.data.totalSize)}
+          </span>
+        )}
+        <span className="flex-1" />
+        <button className="btn-primary" disabled={!chosen.length} onClick={() => setTarget(true)}>
+          Restore {chosen.length ? count(chosen.length) : 'selected'} here…
+        </button>
+      </div>
+      {r.isLoading ? (
+        <Loading />
+      ) : r.error ? (
+        <ErrorBox error={r.error} />
+      ) : !items.length ? (
+        <Empty>The backup has nothing that is missing here.</Empty>
+      ) : (
+        <div className="card px-3 py-1">
+          <label className="flex items-center gap-2 py-1.5 text-xs muted">
+            <input type="checkbox" className="accent-accent" checked={chosen.length === items.length} onChange={(e) => setTicked(new Set(e.target.checked ? items.map((f) => f.id) : []))} />
+            Select all {count(items.length)} shown
+          </label>
+          <div className="divide-y divide-line/60">
+            {items.map((f) => (
+              <label key={f.id} className="flex cursor-pointer items-center gap-3 px-1 py-1.5 text-sm hover:bg-accent-faint">
+                <input type="checkbox" className="accent-accent" checked={ticked.has(f.id)} onChange={(e) => setTicked(toggled(ticked, f.id, e.target.checked))} />
+                <span className="min-w-0 flex-1 truncate" title={f.parentPath}>
+                  {f.relPath}
+                </span>
+                <span className="w-20 text-right tabular">{bytes(f.size)}</span>
+              </label>
+            ))}
+          </div>
+          {r.data!.total > items.length && (
+            <button className="btn-ghost mt-2" onClick={() => setPages(pages + 1)}>
+              Show more ({count(r.data!.total - items.length)} left)
+            </button>
+          )}
+        </div>
+      )}
+      {target && <RestoreExtras files={chosen} onClose={() => setTarget(false)} />}
+    </>
+  )
+}
+
+const toggled = (set: ReadonlySet<number>, id: number, on: boolean) => {
+  const next = new Set(set)
+  if (on) next.add(id)
+  else next.delete(id)
+  return next
+}
+
+function RestoreExtras({ files, onClose }: { files: ExtraRow[]; onClose: () => void }) {
+  const navigate = useNavigate()
+  const added = usePlanAdded()
+  const { existing, field } = usePlanChoice()
+  const create = useMutation({
+    mutationFn: () => api<{ id: number }>('/plans/restore-missing', { method: 'POST', json: { ids: files.map((f) => f.id), planId: existing?.id } }),
+    onSuccess: (p) => {
+      added(p)
+      leaveOverlay(navigate, `/actions/${p.id}`)
+    },
+  })
+  return (
+    <Modal open onClose={onClose} title={`Restore ${count(files.length)} file${files.length === 1 ? '' : 's'} from the backup`}>
+      <div className="space-y-4">
+        <p className="text-sm muted">
+          Each file ({bytes(files.reduce((n, f) => n + f.size, 0))} together) is created where it was here, checked against the backup’s size and content hash. Nothing that exists is
+          overwritten; undo removes the files again.
+        </p>
+        {field}
+        {create.error && <ErrorBox error={create.error} />}
+        <div className="flex justify-end gap-2">
+          <button className="btn-secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="btn-primary" disabled={create.isPending} onClick={() => create.mutate()}>
+            {existing ? `Add to “${existing.name}”` : 'Create plan for review'}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+/** Sends files the backup lacks to it, as a job. */
+function useSend() {
+  return useMutation({ mutationFn: (body: { entryIds?: number[]; allMissing?: boolean }) => api<{ queued: number }>('/integrations/parent/send', { method: 'POST', json: body }) })
+}
+
 function Files({ state }: { state: FileState }) {
   const [q, setQParam] = useUrlParam('q')
   const setQ = (v: string) => setQParam(v, { replace: true })
   const [preview, open] = useFilePreview()
   // Every damaged file (corrupt here, or flagged by the integrity check): replaced with the backup's copy, or any other action.
   const plan = useUrlOverlay('plan')
+  const sendAll = useSend()
   const totals = useQuery({
     queryKey: ['parent', 'files', state, q, 'totals'],
     queryFn: () => api<{ total: number; totalSize: number }>('/integrations/parent/files', { query: { state, q, limit: 1 } }),
@@ -514,6 +675,11 @@ function Files({ state }: { state: FileState }) {
           <span className="text-sm muted">
             {count(totals.data.total)} files · {bytes(totals.data.totalSize)}
           </span>
+        )}
+        {state === 'missing' && (
+          <button className="btn-primary ml-auto" disabled={!totals.data?.total || sendAll.isPending || sendAll.isSuccess} onClick={() => sendAll.mutate({ allMissing: true })} title="Copy every missing file to the backup; it must allow that in its settings">
+            {sendAll.isSuccess ? 'Sending…' : 'Send all missing to the backup'}
+          </button>
         )}
         {state === 'corrupt' && (
           <span className="ml-auto flex flex-wrap gap-2">
@@ -531,6 +697,7 @@ function Files({ state }: { state: FileState }) {
           </span>
         )}
       </div>
+      {sendAll.error && <ErrorBox error={sendAll.error} />}
       <p className="mb-3 text-xs muted">Open a file to compare it with the backup and plan an action for it alone; the panel stays open, so ← / → go on with the next file.</p>
       <div className="card px-3 py-1">
         <FileList state={state} q={q} onOpen={open} />

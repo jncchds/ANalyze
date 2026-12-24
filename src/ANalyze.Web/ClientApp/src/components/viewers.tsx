@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { Link } from 'react-router'
 import clsx from 'clsx'
 import { api, fileUrl } from '../api/client'
 import type { Entry } from '../api/types'
 import { bytes } from '../lib/format'
-import { Empty, ErrorBox, Loading } from './ui'
+import { archivePlace, useArchiveTest, type ArchivePair } from './ArchivePairs'
+import { contentKind, ContentView, memberUrl } from './ContentCompare'
+import { ExtractDialog } from './ExtractDialog'
+import { Empty, ErrorBox, Loading, Modal } from './ui'
 
 interface TextChunk {
   text: string
@@ -159,7 +163,14 @@ export function HexView({ entry }: { entry: Entry }) {
   )
 }
 
+/** The path an archive's file is indexed under: slashes, without a leading "./" or "/". */
+const memberPath = (path: string) => path.replace(/\\/g, '/').replace(/^(\.?\/)+/, '')
+
 export function ArchiveView({ entry }: { entry: Entry }) {
+  const [member, setMember] = useState<{ path: string; size: number }>()
+  const [extract, setExtract] = useState(false)
+  const test = useArchiveTest()
+  const pairs = useQuery({ queryKey: ['archive-overlaps', 'of', entry.id], queryFn: () => api<ArchivePair[]>('/archives/overlaps', { query: { id: entry.id, limit: 5 } }) })
   const q = useQuery({
     queryKey: ['archive', entry.id],
     queryFn: () => api<{ items: { path: string; size: number; compressedSize: number; isDir: boolean; modified?: string }[]; total: number; truncated: boolean; error?: string }>(`/files/${entry.id}/archive`),
@@ -171,21 +182,67 @@ export function ArchiveView({ entry }: { entry: Entry }) {
   const unpacked = items.reduce((s, i) => s + i.size, 0)
   return (
     <div>
-      <p className="mb-2 text-xs muted">
-        {q.data?.total.toLocaleString()} entries · {bytes(unpacked)} unpacked{q.data?.truncated ? ' (first 5000 shown)' : ''}
-      </p>
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <p className="flex-1 text-xs muted">
+          {q.data?.total.toLocaleString()} entries · {bytes(unpacked)} unpacked{q.data?.truncated ? ' (first 5000 shown)' : ''}
+        </p>
+        <button className="btn-secondary px-2 py-1 text-xs" disabled={test.isPending || test.isSuccess} onClick={() => test.mutate([entry.id])} title="Read every file in the archive and compare it with its CRC32">
+          {test.isSuccess ? 'Testing…' : 'Test'}
+        </button>
+        <button className="btn-secondary px-2 py-1 text-xs" onClick={() => setExtract(true)}>
+          Extract…
+        </button>
+      </div>
+      {test.error && <ErrorBox error={test.error} />}
+      {!!pairs.data?.length && (
+        <ul className="mb-2 space-y-0.5 text-xs">
+          {pairs.data.map((p) => {
+            const other = p.a.id === entry.id ? p.b : p.a
+            const inOther = p.a.id === entry.id ? p.aInB : p.bInA
+            return (
+              <li key={other.id} className="flex gap-2">
+                <span className="min-w-0 flex-1 truncate" title={archivePlace(other)}>
+                  {inOther ? 'All its files are also in' : `Shares ${p.sharedFiles.toLocaleString()} files with`} 🗜 {archivePlace(other)}
+                </span>
+                <Link className="link shrink-0" to={`/duplicates/archive-compare?a=${entry.id}&b=${other.id}`}>
+                  Compare
+                </Link>
+              </li>
+            )
+          })}
+        </ul>
+      )}
       <div className="max-h-[60vh] overflow-auto rounded-md border border-line">
         <table className="w-full text-xs">
           <tbody>
             {items.map((i) => (
               <tr key={i.path} className="border-b border-line/60">
-                <td className="px-2 py-1 break-all">{i.isDir ? '📁 ' : ''}{i.path}</td>
+                <td className="px-2 py-1 break-all">
+                  {i.isDir ? (
+                    `📁 ${i.path}`
+                  ) : (
+                    <button className="text-left hover:text-accent" onClick={() => setMember({ path: memberPath(i.path), size: i.size })} title="Look at this file without extracting it">
+                      {i.path}
+                    </button>
+                  )}
+                </td>
                 <td className="px-2 py-1 text-right whitespace-nowrap tabular">{i.isDir ? '' : bytes(i.size)}</td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+      {member && (
+        <Modal open wide onClose={() => setMember(undefined)} title={<span className="font-mono text-sm break-all">{member.path}</span>}>
+          <ContentView source={{ label: member.path, url: memberUrl(entry.id, member.path), size: member.size }} kind={contentKind(member.path)} />
+          <p className="mt-3 text-right">
+            <a className="btn-secondary" href={`${memberUrl(entry.id, member.path)}&download=true`}>
+              Download
+            </a>
+          </p>
+        </Modal>
+      )}
+      {extract && <ExtractDialog archiveId={entry.id} name={entry.name} onClose={() => setExtract(false)} />}
     </div>
   )
 }

@@ -17,6 +17,16 @@
 - fix: Similar folders no longer counts a file twice when the other folder holds several copies of it
 - feat: "Repair from archive…" on an extracted archive's comparison page extracts files again from the archive into a draft plan: damaged copies (cut short, another size, or another CRC32 after "Check against archive") and missing files (with any missing folders). Like replacing damaged files with the backup's copy, the damaged file goes to the trash or is kept (as `~name` by default, any path template); every file is checked against the archive's size and CRC32 before it takes its place, and undo removes the created files and puts the damaged ones back. A tar or .gz is decompressed once for all the files a plan takes from it
 - feat: a move that overwrites (policy "Overwrite") keeps the file it replaces, renamed as `{relDir}/~{name}` by default (any path template, " (2)" when the name is taken), instead of losing it; "Overwrite it: the old file is lost" is still a choice. The review shows where the old file goes, and undo moves the item back and returns the old file to its place
+- feat: files inside archives can be opened without extracting them, and compared side by side with the copy on disk (images, video, audio, PDF, text, bytes); so can any two files of "Compare folders" and of two archives
+- feat: files can be ticked in "Compare folders" and "Compare with archive": replace just those with the archive's version (keeping the old ones if you like), dedupe or merge just those, or trash, move or delete them
+- feat: "Compare folders" lets you choose the version to keep where files differ (newer, larger, one folder's, or both), merges folders on different roots, and "Hash now" reads files that are only known to have the same size
+- feat: Duplicates → Archives sharing files finds archives holding the same files, compares two of them, and removes one that another contains
+- feat: "Extract…" on an archive plans extracting all of it to a folder you choose; "Repair…" is also in the list of extracted archives, and copies can be deleted instead of trashed
+- feat: "Check both sides" (or "Test" on an archive) reads every file inside the archive too, so you know it can still be extracted
+- feat: "Keep this" on a copy in a duplicate group keeps exactly that one; similar folders can be deduped without opening the comparison
+- feat: the Backup page lists files that are only on the backup and restores them, acts on several ticked files, and sends missing files to the backup when that instance accepts them (new setting, off by default)
+- fix: removing an extracted copy no longer takes files whose CRC32 check failed, and right before a file is removed its counterpart is checked: the archive must really give it back, or the extracted files must match
+- fix: a plan can no longer remove both an archive and its extracted files; the review warns, and the second one is skipped
 - feat: development builds of a branch: the tag `v<VERSION>-dev` publishes the images `latest-dev` and `<VERSION>-dev` and a draft release with the desktop apps
 
 ## v0.1.16 — 2026-12-23

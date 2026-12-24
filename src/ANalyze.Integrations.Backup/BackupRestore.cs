@@ -55,13 +55,43 @@ internal sealed class BackupRestoreSource(IntegrationHost host, ParentIntegratio
             """, r => r.GetInt64(0));
     }
 
-    public async Task<Stream> OpenAsync(long entryId, CancellationToken ct)
+    public async Task<IReadOnlyDictionary<(int RootId, string RelPath), BackupCopy>> FindMissingAsync(IReadOnlyCollection<(int RootId, string RelPath)> files, CancellationToken ct)
+    {
+        var found = new Dictionary<(int RootId, string RelPath), BackupCopy>();
+        if (files.Count == 0 || !(await host.LoadAsync(plugin.Id, ct)).Enabled || await plugin.LoadSnapshotAsync(ct) is not { } snap)
+        {
+            return found;
+        }
+
+        using var c = database.Open();
+        foreach (var (root, rel) in files)
+        {
+            var row = Db.Query(c, "SELECT Size, Hash FROM BackupOnlyFiles WHERE LocalRootId = @r AND LocalRelPath = @p",
+                r => (Size: r.GetInt64(0), Hash: r.IsDBNull(1) ? null : r.GetString(1)), ("@r", root), ("@p", rel));
+            if (row.Count > 0)
+            {
+                found[(root, rel)] = new BackupCopy($"{snap.ParentName}:{BackupEndpoints.ParentPath(roots, snap, root, rel) ?? rel}", row[0].Size, row[0].Hash, false, false);
+            }
+        }
+
+        return found;
+    }
+
+    public Task<Stream> OpenAsync(long entryId, CancellationToken ct) => OpenAsync(async () =>
+    {
+        var f = await compare.LocateAsync(entryId, ct);
+        return new BackupCompare.ParentPlace(f.Client, f.ParentName, f.ParentRootId, f.ParentRel, f.ParentPath);
+    }, ct);
+
+    public Task<Stream> OpenMissingAsync(int rootId, string relPath, CancellationToken ct) => OpenAsync(() => compare.WhereAsync(rootId, relPath, ct), ct);
+
+    private static async Task<Stream> OpenAsync(Func<Task<BackupCompare.ParentPlace>> locate, CancellationToken ct)
     {
         HttpResponseMessage? res;
-        BackupCompare.ParentFile f;
+        BackupCompare.ParentPlace f;
         try
         {
-            f = await compare.LocateAsync(entryId, ct);
+            f = await locate();
             res = await f.Client.ContentAsync(f.ParentRootId, f.ParentRel, null, ct);
         }
         catch (Exception e) when (e is InvalidOperationException or HttpRequestException or UriFormatException

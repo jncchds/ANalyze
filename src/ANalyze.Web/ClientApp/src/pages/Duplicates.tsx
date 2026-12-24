@@ -4,8 +4,11 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 import clsx from 'clsx'
 import { api, fileUrl } from '../api/client'
 import type { DedupeKeep } from '../api/types'
+import { ArchivePairs } from '../components/ArchivePairs'
 import { EntryDrawer } from '../components/EntryDrawer'
 import { ExtractedArchives } from '../components/ExtractedArchives'
+import type { CompareRow } from '../components/FolderCompare'
+import { FolderDedupeDialog } from '../components/FolderDedupeDialog'
 import { DedupeOpField, usePlanAdded, usePlanChoice, type DedupeOp } from '../components/PlanDialog'
 import { Empty, ErrorBox, Field, FilterInput, Loading, Modal, PageTitle, Section, ShareBar, Stat, Tabs } from '../components/ui'
 import { useScope } from '../hooks/useScope'
@@ -64,14 +67,15 @@ const IMAGE_EXT = /\.(jpe?g|png|gif|webp|bmp|heic|avif|tiff?)$/i
 
 export default function Duplicates() {
   const { rootId } = useScope()
-  // Tab, sort, page, filter, the file panel and the dedupe dialog (`?dedupe=all|<hash>`) are in the URL, so Back steps through them.
-  const [tab, setTab] = useUrlEnum('tab', ['groups', 'folders', 'archives'] as const, 'groups')
+  // Tab, sort, page, filter, the file panel and the dedupe dialog (`?dedupe=all|<hash>|<hash>:<entry id to keep>`) are in the URL, so Back steps through them.
+  const [tab, setTab] = useUrlEnum('tab', ['groups', 'folders', 'archives', 'pairs'] as const, 'groups')
   const [sort, setSort] = useUrlParam('sort', 'wasted')
   const [offset, setOffset] = useUrlNumber('offset')
   const [q, setQ] = useUrlParam('q')
   const preview = useEntryPreview()
   const dedupe = useUrlOverlay('dedupe')
-  const wizard = dedupe.value === null ? null : dedupe.value === 'all' ? {} : { hashes: [dedupe.value] }
+  const wizard = dedupe.value === null ? null : dedupe.value === 'all' ? {} : { hash: dedupe.value.split(':')[0], keepId: Number(dedupe.value.split(':')[1]) || undefined }
+  const [pairDedupe, setPairDedupe] = useState<FolderPair>()
 
   const page = (offset: number) => ({
     queryKey: ['duplicates', rootId, sort, offset, q],
@@ -114,6 +118,7 @@ export default function Duplicates() {
           { id: 'groups', label: 'Groups' },
           { id: 'folders', label: 'Similar folders' },
           { id: 'archives', label: 'Extracted archives' },
+          { id: 'pairs', label: 'Archives sharing files' },
         ]}
         value={tab}
         onChange={setTab}
@@ -164,7 +169,7 @@ export default function Duplicates() {
                       Dedupe this…
                     </button>
                   </div>
-                  <Copies group={g} onOpen={preview.open} />
+                  <Copies group={g} onOpen={preview.open} onKeep={(id) => dedupe.open(`${g.hash}:${id}`)} />
                 </div>
               ))}
               <div className="flex items-center justify-center gap-3">
@@ -184,6 +189,7 @@ export default function Duplicates() {
       )}
 
       {tab === 'archives' && <ExtractedArchives />}
+      {tab === 'pairs' && <ArchivePairs />}
 
       {tab === 'folders' && (
         <Section title="Folder pairs sharing identical files" actions={<span className="text-xs muted">often copied backups or extracted archives</span>}>
@@ -236,6 +242,9 @@ export default function Duplicates() {
                   <Link to={`/duplicates/compare?a=${p.a.id}&b=${p.b.id}`} className="btn-secondary px-2.5 py-1 text-xs" title="Compare the two folders file by file">
                     Compare
                   </Link>
+                  <button className="btn-secondary px-2.5 py-1 text-xs" onClick={() => setPairDedupe(p)} title="Keep the files of one folder and remove their copies in the other, or merge the two">
+                    Dedupe…
+                  </button>
                 </li>
               ))}
             </ul>
@@ -244,13 +253,14 @@ export default function Duplicates() {
       )}
 
       <EntryDrawer preview={preview} list={files} />
-      {wizard && <DedupeWizard key={dedupe.value} hashes={wizard.hashes} onClose={dedupe.close} />}
+      {wizard && <DedupeWizard key={dedupe.value} hash={wizard.hash} keepId={wizard.keepId} onClose={dedupe.close} />}
+      {pairDedupe && <PairDedupe pair={pairDedupe} onClose={() => setPairDedupe(undefined)} />}
     </>
   )
 }
 
 /** The files of a group: the first few, or on request all. */
-function Copies({ group, onOpen }: { group: Group; onOpen: (id: number) => void }) {
+function Copies({ group, onOpen, onKeep }: { group: Group; onOpen: (id: number) => void; onKeep: (id: number) => void }) {
   const [all, setAll] = useState(false)
   const more = useQuery({
     queryKey: ['duplicates', 'members', group.hash],
@@ -270,6 +280,9 @@ function Copies({ group, onOpen }: { group: Group; onOpen: (id: number) => void 
             </button>
             {m.nLink > 1 && <span className="pill-muted" title="Shares storage with other names">linked ×{m.nLink}</span>}
             <span className="shrink-0 text-xs muted">{date(m.mTime)}</span>
+            <button className="btn-ghost shrink-0 px-1.5 py-0.5 text-xs" onClick={() => onKeep(m.id)} title="Keep this copy and remove the others">
+              Keep this
+            </button>
           </li>
         ))}
       </ul>
@@ -284,7 +297,10 @@ function Copies({ group, onOpen }: { group: Group; onOpen: (id: number) => void 
 }
 
 /** Chooses which copy to keep and what to do with the others; creates a draft plan for review, or adds to a draft. */
-function DedupeWizard({ hashes, onClose }: { hashes?: string[]; onClose: () => void }) {
+function DedupeWizard({ hash, keepId, onClose }: { hash?: string; keepId?: number; onClose: () => void }) {
+  // The copies to choose from, for one group.
+  const members = useQuery({ queryKey: ['duplicates', 'members', hash], queryFn: ({ signal }) => api<Member[]>(`/duplicates/${hash}/members`, { signal }), enabled: !!hash })
+  const [picked, setPicked] = useState<number | undefined>(keepId)
   const navigate = useNavigate()
   const added = usePlanAdded()
   const { existing, field } = usePlanChoice()
@@ -300,8 +316,10 @@ function DedupeWizard({ hashes, onClose }: { hashes?: string[]; onClose: () => v
         json: {
           keep,
           op,
-          hashes,
-          rootId,
+          hashes: hash ? [hash] : undefined,
+          keepIds: picked ? [picked] : undefined,
+          // One group is deduped wherever its copies are.
+          rootId: hash ? undefined : rootId,
           minSize,
           preferredFolders: preferred.split('\n').map((s) => s.trim()).filter(Boolean),
           planId: existing?.id,
@@ -313,25 +331,42 @@ function DedupeWizard({ hashes, onClose }: { hashes?: string[]; onClose: () => v
     },
   })
   return (
-    <Modal open onClose={onClose} title={hashes ? 'Dedupe this group' : 'Dedupe all duplicates'}>
+    <Modal open onClose={onClose} title={hash ? 'Dedupe this group' : 'Dedupe all duplicates'}>
       <div className="space-y-4">
         {field}
         <Field label="Keep">
-          <select className="input" value={keep} onChange={(e) => setKeep(e.target.value as DedupeKeep)}>
+          <select
+            className="input"
+            value={picked ?? keep}
+            onChange={(e) => {
+              const id = Number(e.target.value)
+              setPicked(id || undefined)
+              if (!id) setKeep(e.target.value as DedupeKeep)
+            }}
+          >
             <option value="oldest">The oldest copy (usually the original)</option>
             <option value="newest">The newest copy</option>
             <option value="shortestPath">The copy closest to the root</option>
             <option value="longestPath">The most deeply organized copy</option>
             <option value="preferredFolder">The copy in a preferred folder…</option>
+            {hash && (
+              <optgroup label="Exactly this copy">
+                {members.data?.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.rootName}/{m.relPath}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
         </Field>
-        {keep === 'preferredFolder' && (
+        {keep === 'preferredFolder' && !picked && (
           <Field label="Preferred folders, in order (relative to the root)" hint="The first folder that contains a copy wins; otherwise the oldest copy is kept.">
             <textarea className="input font-mono" rows={4} value={preferred} onChange={(e) => setPreferred(e.target.value)} placeholder={'Photos\nMusic/Library'} />
           </Field>
         )}
         <DedupeOpField op={op} setOp={setOp} />
-        {!hashes && (
+        {!hash && (
           <Field label="Only files larger than (MB)">
             <input className="input" type="number" min={0} value={minSize / 1048576} onChange={(e) => setMinSize(Number(e.target.value) * 1048576)} />
           </Field>
@@ -347,6 +382,24 @@ function DedupeWizard({ hashes, onClose }: { hashes?: string[]; onClose: () => v
           </button>
         </div>
       </div>
+    </Modal>
+  )
+}
+
+/** Dedupes or merges two similar folders without opening their comparison first. */
+function PairDedupe({ pair: { a, b }, onClose }: { pair: FolderPair; onClose: () => void }) {
+  const compare = useQuery({
+    queryKey: ['folder-compare', a.id, b.id, ''],
+    queryFn: () => api<{ a: { id: number; rootId: number }; b: { id: number; rootId: number }; files: CompareRow[]; capped: boolean }>('/duplicates/compare', { query: { a: a.id, b: b.id } }),
+  })
+  const d = compare.data
+  if (d && !d.capped) {
+    const side = (s: PairSide, x: { id: number; rootId: number }) => ({ id: x.id, rootId: x.rootId, name: `${s.root ?? '?'}/${s.relPath}` })
+    return <FolderDedupeDialog files={d.files} a={side(a, d.a)} b={side(b, d.b)} dir="" onClose={onClose} />
+  }
+  return (
+    <Modal open onClose={onClose} title="Dedupe or merge these folders">
+      {compare.error ? <ErrorBox error={compare.error} /> : d?.capped ? <p className="text-sm">A folder has more than 50,000 files: compare smaller folders to plan from them.</p> : <Loading />}
     </Modal>
   )
 }

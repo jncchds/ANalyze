@@ -364,6 +364,8 @@ function stopHint(kind: string, title: string) {
       return 'Stop applying the plan; items done so far stay done'
     case 'trash':
       return 'Stop emptying the trash; what was deleted so far stays deleted'
+    case 'upload':
+      return 'Stop sending files to the backup; files sent so far stay there'
     case 'rules':
       return 'Stop applying rules; files done so far keep their new categories'
     default:

@@ -1,9 +1,10 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import { Link } from 'react-router'
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { api } from '../api/client'
+import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
+import { api, fileUrl } from '../api/client'
 import { FolderCompare, type CompareRow, type CompareText } from '../components/FolderCompare'
 import { FolderDedupeDialog } from '../components/FolderDedupeDialog'
+import { PlanDialog } from '../components/PlanDialog'
 import { Empty, ErrorBox, Loading, PageTitle, ShareBar, Stat } from '../components/ui'
 import { useUrlOverlay, useUrlParams } from '../hooks/useUrlState'
 import { bytes, count } from '../lib/format'
@@ -103,8 +104,11 @@ export default function FolderComparePage() {
     return s
   }, [files])
   const capped = !!d?.capped
-  const sameRoot = !!d && d.a.rootId === d.b.rootId
-  const canDedupe = useMemo(() => !capped && (['a', 'b'] as const).some((keep) => folderPlan(files, keep, { moved: true, merge: sameRoot }).total > 0), [files, capped, sameRoot])
+  const unhashed = useMemo(() => files.some((f) => f.state === 'matched' && f.crc !== 'match' && f.size > 0), [files])
+  const hashing = useMutation({ mutationFn: () => api<{ queued: number }>('/duplicates/compare/hash', { method: 'POST', json: { a, b } }) })
+  // Ticked files: only those deduped or merged, or any action for one side's.
+  const [picked, setPicked] = useState<{ rows: CompareRow[]; action: 'dedupe' | 'a' | 'b' }>()
+  const canDedupe = useMemo(() => !capped && (['a', 'b'] as const).some((keep) => folderPlan(files, keep, { moved: true, merge: true, differing: 'both' }).total > 0), [files, capped])
   const text = useMemo<CompareText>(
     () => ({
       tree: 'Folders in A and B',
@@ -161,6 +165,16 @@ export default function FolderComparePage() {
             >
               ↑ One level up
             </button>
+            {unhashed && (
+              <button
+                className="btn-secondary"
+                disabled={hashing.isPending || hashing.isSuccess}
+                onClick={() => hashing.mutate()}
+                title="Some files have the same size but no content hash yet: read them now, so the comparison knows whether they are the same"
+              >
+                {hashing.isSuccess ? 'Hashing…' : 'Hash now'}
+              </button>
+            )}
             <button
               className="btn-primary"
               disabled={!canDedupe}
@@ -174,6 +188,7 @@ export default function FolderComparePage() {
       >
         Compare folders
       </PageTitle>
+      {hashing.error && <ErrorBox error={hashing.error} />}
 
       <div className="mb-4 grid gap-2 md:grid-cols-2">
         {(['a', 'b'] as const).map((k) => {
@@ -220,7 +235,49 @@ export default function FolderComparePage() {
         <Stat label="Same path, different" value={count(stats.other)} hint={stats.other ? 'another size or content' : 'none'} />
       </div>
 
-      <FolderCompare files={files} text={text} defaultShow="all" />
+      <FolderCompare
+        files={files}
+        text={text}
+        defaultShow="all"
+        sources={(f) => ({
+          a: f.sourceId != null ? { label: 'A', url: fileUrl(f.sourceId, 'content'), size: f.size } : undefined,
+          b: f.entryId != null ? { label: 'B', url: fileUrl(f.entryId, 'content'), size: f.diskSize ?? 0 } : undefined,
+        })}
+        actions={(rows) => {
+          const inA = rows.filter((f) => f.sourceId != null).length
+          const inB = rows.filter((f) => f.entryId != null).length
+          return (
+            <>
+              {!capped && (
+                <button className="btn-primary px-2.5 py-1 text-xs" onClick={() => setPicked({ rows, action: 'dedupe' })}>
+                  Dedupe or merge…
+                </button>
+              )}
+              {inA > 0 && (
+                <button className="btn-secondary px-2.5 py-1 text-xs" onClick={() => setPicked({ rows, action: 'a' })} title="Trash, move or delete these files in A">
+                  Files in A ({count(inA)})…
+                </button>
+              )}
+              {inB > 0 && (
+                <button className="btn-secondary px-2.5 py-1 text-xs" onClick={() => setPicked({ rows, action: 'b' })} title="Trash, move or delete these files in B">
+                  Files in B ({count(inB)})…
+                </button>
+              )}
+            </>
+          )
+        }}
+      />
+      {picked && picked.action !== 'dedupe' && (
+        <PlanDialog
+          open
+          onClose={() => setPicked(undefined)}
+          entryIds={picked.rows.map((f) => (picked.action === 'a' ? f.sourceId : f.entryId)).filter((id): id is number => id != null)}
+          title={`Plan an action for files in ${picked.action.toUpperCase()}`}
+        />
+      )}
+      {picked?.action === 'dedupe' && (
+        <FolderDedupeDialog files={files} only={picked.rows} a={{ id: d.a.id, rootId: d.a.rootId, name: where(d.a) }} b={{ id: d.b.id, rootId: d.b.rootId, name: where(d.b) }} dir="" onClose={() => setPicked(undefined)} />
+      )}
       {dedupe.value !== null && (
         <FolderDedupeDialog files={files} a={{ id: d.a.id, rootId: d.a.rootId, name: where(d.a) }} b={{ id: d.b.id, rootId: d.b.rootId, name: where(d.b) }} dir={params.get('dir') ?? ''} onClose={dedupe.close} />
       )}

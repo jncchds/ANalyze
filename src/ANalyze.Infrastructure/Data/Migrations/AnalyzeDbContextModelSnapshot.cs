@@ -58,6 +58,9 @@ namespace ANalyze.Infrastructure.Data.Migrations
                     b.Property<int>("PlanId")
                         .HasColumnType("INTEGER");
 
+                    b.Property<bool>("ReplaceTarget")
+                        .HasColumnType("INTEGER");
+
                     b.Property<int>("RootId")
                         .HasColumnType("INTEGER");
 
@@ -70,6 +73,9 @@ namespace ANalyze.Infrastructure.Data.Migrations
 
                     b.Property<string>("TargetPath")
                         .HasColumnType("TEXT");
+
+                    b.Property<int?>("TargetRootId")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("UndoPath")
                         .HasColumnType("TEXT");
@@ -332,6 +338,12 @@ namespace ANalyze.Infrastructure.Data.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("BadMemberPaths")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("BadMembers")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("Error")
                         .HasColumnType("TEXT");
 
@@ -354,6 +366,12 @@ namespace ANalyze.Infrastructure.Data.Migrations
                         .HasColumnType("INTEGER");
 
                     b.Property<bool>("Streamed")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("TestError")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long?>("TestedAt")
                         .HasColumnType("INTEGER");
 
                     b.HasKey("EntryId");
@@ -441,6 +459,32 @@ namespace ANalyze.Infrastructure.Data.Migrations
                     b.HasIndex("LocalRootId", "LocalRelPath");
 
                     b.ToTable("BackupFiles");
+                });
+
+            modelBuilder.Entity("ANalyze.Domain.BackupOnlyFile", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Hash")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LocalRelPath")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("LocalRootId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("Size")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("LocalRootId", "LocalRelPath");
+
+                    b.ToTable("BackupOnlyFiles");
                 });
 
             modelBuilder.Entity("ANalyze.Domain.Category", b =>

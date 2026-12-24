@@ -1,5 +1,4 @@
 using ANalyze.Infrastructure.Data;
-using System.IO.Hashing;
 using System.Text.Json;
 using ANalyze.Infrastructure;
 using ANalyze.Infrastructure.Logging;
@@ -103,7 +102,7 @@ internal sealed class ExtractionVerifier(DbConnection read, DbConnection write, 
                     return;
                 }
 
-                var crc = await Crc32Async(path, ct);
+                var crc = await Hashing.Crc32Async(path, n => Interlocked.Add(ref ctx.HashedBytes, n), ct);
                 if (!Unchanged(path, f))
                 {
                     Interlocked.Increment(ref unverified);
@@ -131,21 +130,6 @@ internal sealed class ExtractionVerifier(DbConnection read, DbConnection write, 
         });
 
         return (ok, [.. bad.Order(StringComparer.Ordinal)], unverified);
-    }
-
-    private async Task<long> Crc32Async(string path, CancellationToken ct)
-    {
-        var crc = new Crc32();
-        var buffer = new byte[1 << 20];
-        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        int n;
-        while ((n = await fs.ReadAsync(buffer, ct)) > 0)
-        {
-            crc.Append(buffer.AsSpan(0, n));
-            Interlocked.Add(ref ctx.HashedBytes, n);
-        }
-
-        return crc.GetCurrentHashAsUInt32();
     }
 
     private static bool Unchanged(string path, MemberMatch f)

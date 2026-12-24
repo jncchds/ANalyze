@@ -37,6 +37,16 @@ internal sealed class ContentHasher(DbConnection read, DbConnection write, ScanC
     public Task<long> HashMissingAsync() =>
         RunAsync("hashing", "FullHash IS NULL", $"ORDER BY {DuplicateFinder.IdentitySql}", [], maxBytes: 0, verify: false, countIndex: AnalyzeDbContext.UnhashedIndex);
 
+    /// <summary>Full hash for those of the given files that have none.</summary>
+    public async Task HashAsync(IReadOnlyList<long> ids)
+    {
+        foreach (var chunk in ids.Distinct().Chunk(5000))
+        {
+            // Ids are numbers, so they can go into the statement as they are.
+            await RunAsync("hashing", $"FullHash IS NULL AND Id IN ({string.Join(',', chunk)})", $"ORDER BY {DuplicateFinder.IdentitySql}", [], maxBytes: 0, verify: false);
+        }
+    }
+
     /// <summary>Re-reads files hashed before <paramref name="olderThan"/> (oldest first, up to <paramref name="maxBytes"/>; 0 = all).</summary>
     public Task<long> VerifyAsync(long olderThan, long maxBytes) =>
         RunAsync("verifying", "FullHash IS NOT NULL AND COALESCE(HashedAt, 0) < @cut", "ORDER BY COALESCE(HashedAt, 0), Id", [("@cut", olderThan)], maxBytes, verify: true);

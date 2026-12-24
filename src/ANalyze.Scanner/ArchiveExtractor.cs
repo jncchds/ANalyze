@@ -1,6 +1,5 @@
 using System.IO.Hashing;
 using SharpCompress.Archives;
-using SharpCompress.Readers;
 
 namespace ANalyze.Scanner;
 
@@ -10,8 +9,8 @@ public sealed record ExtractedMember(long Size, uint Crc, string Hash, DateTime?
 /// <summary>
 /// Extracts single files of archives for plans (<c>ActionOp.Extract</c>), matching members by their normalized path
 /// (<see cref="ArchiveIndexer.Normalize"/>). zip, rar and 7z are opened once and kept open while consecutive files come from the same
-/// archive; tar and single-file compressed archives have no index, so the first file asked of one decompresses it once and writes every
-/// file announced with <see cref="Want"/> to its own temporary file on the way.
+/// archive. Tar and single-file compressed archives (no index), and 7z and solid rar (compressed as one), are decompressed once: the first
+/// file asked of one reads it and writes every file announced with <see cref="Want"/> to its own temporary file on the way.
 /// </summary>
 public sealed class ArchiveExtractor : IDisposable
 {
@@ -38,13 +37,7 @@ public sealed class ArchiveExtractor : IDisposable
     /// </summary>
     public async Task<ExtractedMember> ExtractAsync(string archivePath, string archiveName, string memberPath, string tmpPath, CancellationToken ct)
     {
-        var ext = Path.GetExtension(archiveName).TrimStart('.').ToLowerInvariant();
-        if (ext == "gz" && archiveName.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase))
-        {
-            ext = "tgz";
-        }
-
-        if (!ArchiveIndexer.IsStreamed(ext))
+        if (!ArchiveIndexer.IsStreamed(ArchiveContents.ExtOf(archiveName)) && !PassNeeded(archivePath))
         {
             return await FromIndexedAsync(archivePath, memberPath, tmpPath, ct);
         }
@@ -70,48 +63,63 @@ public sealed class ArchiveExtractor : IDisposable
 
     private async Task<ExtractedMember> FromIndexedAsync(string archivePath, string memberPath, string tmpPath, CancellationToken ct)
     {
-        if (_openPath != archivePath)
-        {
-            _open?.Dispose();
-            (_open, _openPath) = (null, null);
-            _open = ArchiveFactory.OpenArchive(archivePath);
-            _openPath = archivePath;
-        }
-
+        Open(archivePath);
         var entry = _open!.Entries.FirstOrDefault(e => !e.IsDirectory && string.IsNullOrEmpty(e.LinkTarget) && ArchiveIndexer.Normalize(e.Key) == memberPath)
             ?? throw new FileNotFoundException("The archive does not have this file (any more)");
         await using var input = entry.OpenEntryStream();
         return await CopyAsync(input, tmpPath, entry.LastModifiedTime, ct);
     }
 
-    /// <summary>One pass over a streamed archive, writing every wanted member to its temporary file.</summary>
+    private void Open(string archivePath)
+    {
+        if (_openPath == archivePath)
+        {
+            return;
+        }
+
+        _open?.Dispose();
+        (_open, _openPath) = (null, null);
+        _open = ArchiveFactory.OpenArchive(archivePath);
+        _openPath = archivePath;
+    }
+
+    /// <summary>Several files wanted from a 7z or solid rar: each would decompress it from the start, so they are taken in one pass.</summary>
+    private bool PassNeeded(string archivePath)
+    {
+        if (_passed.Contains(archivePath))
+        {
+            return true;
+        }
+
+        if (_wanted.GetValueOrDefault(archivePath) is not { Count: > 1 })
+        {
+            return false;
+        }
+
+        Open(archivePath);
+        return ArchiveContents.OnePass(_open!);
+    }
+
+    /// <summary>One pass over an archive, writing every wanted member to its temporary file.</summary>
     private async Task PassAsync(string archivePath, string archiveName, CancellationToken ct)
     {
         _passed.Add(archivePath);
         var wanted = _wanted.GetValueOrDefault(archivePath) ?? [];
-        await using var fs = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
-        using var reader = ReaderFactory.OpenReader(fs, new ReaderOptions { LeaveStreamOpen = true });
-        while (reader.MoveToNextEntry())
+        foreach (var item in ArchiveContents.Read(archivePath, archiveName))
         {
             ct.ThrowIfCancellationRequested();
-            var e = reader.Entry;
-            if (e.IsDirectory || !string.IsNullOrEmpty(e.LinkTarget))
+            if (wanted.TryGetValue(item.Path, out var tmp) && !_prepared.ContainsKey((archivePath, item.Path)))
             {
-                continue;
+                await using var input = item.Open();
+                _prepared[(archivePath, item.Path)] = (tmp, await CopyAsync(input, tmp, item.Modified, ct));
             }
-
-            var p = ArchiveIndexer.Normalize(string.IsNullOrEmpty(e.Key) ? Path.GetFileNameWithoutExtension(archiveName) : e.Key);
-            if (p is null || !wanted.TryGetValue(p, out var tmp) || _prepared.ContainsKey((archivePath, p)))
-            {
-                continue;
-            }
-
-            await using var input = reader.OpenEntryStream();
-            _prepared[(archivePath, p)] = (tmp, await CopyAsync(input, tmp, e.LastModifiedTime, ct));
         }
     }
 
-    private static async Task<ExtractedMember> CopyAsync(Stream input, string tmpPath, DateTime? modified, CancellationToken ct)
+    /// <summary>Stops (<see cref="IOException"/>) when a file turns out larger than this, whatever the archive says.</summary>
+    public long MaxBytes { get; init; } = long.MaxValue;
+
+    private async Task<ExtractedMember> CopyAsync(Stream input, string tmpPath, DateTime? modified, CancellationToken ct)
     {
         var crc = new Crc32();
         var hash = new XxHash128();
@@ -122,6 +130,11 @@ public sealed class ArchiveExtractor : IDisposable
             int n;
             while ((n = await input.ReadAsync(buf, ct)) > 0)
             {
+                if (size + n > MaxBytes)
+                {
+                    throw new IOException("The file is larger than the archive says");
+                }
+
                 crc.Append(buf.AsSpan(0, n));
                 hash.Append(buf.AsSpan(0, n));
                 await output.WriteAsync(buf.AsMemory(0, n), ct);

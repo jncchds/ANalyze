@@ -109,6 +109,21 @@ public sealed class BackupCompare(IntegrationHost host, ParentIntegration plugin
     internal sealed record ParentFile(ParentClient Client, string ParentName, int ParentRootId, string ParentRel, string ParentPath,
         int Root, string Rel, string? Mime, long ParentSize, string? ParentHash, string? Hash, long? HashedAt, long? CorruptAt);
 
+    /// <summary>Where a path here is (or would be) on the parent.</summary>
+    internal sealed record ParentPlace(ParentClient Client, string ParentName, int ParentRootId, string ParentRel, string ParentPath);
+
+    internal async Task<ParentPlace> WhereAsync(int rootId, string relPath, CancellationToken ct) =>
+        Place(await host.LoadAsync(plugin.Id, ct), await plugin.LoadSnapshotAsync(ct) ?? throw new InvalidOperationException("Compare the backup first."), rootId, relPath);
+
+    private ParentPlace Place(IntegrationSettings settings, BackupSnapshot snap, int rootId, string relPath)
+    {
+        var parentPath = BackupEndpoints.ParentPath(roots, snap, rootId, relPath) ?? throw new InvalidOperationException("No path on the parent maps to this file.");
+        var parentRoot = snap.Info.Roots
+            .Where(r => parentPath.StartsWith(r.Path.TrimEnd('/') + "/", StringComparison.Ordinal))
+            .MaxBy(r => r.Path.Length) ?? throw new InvalidOperationException($"{parentPath} is in none of {snap.ParentName}'s roots.");
+        return new ParentPlace(plugin.Client(settings), snap.ParentName, parentRoot.Id, parentPath[(parentRoot.Path.TrimEnd('/').Length + 1)..], parentPath);
+    }
+
     /// <summary>Finds a local file's copy on the parent (from the last sync); throws <see cref="InvalidOperationException"/> when it has none.</summary>
     internal async Task<ParentFile> LocateAsync(long entryId, CancellationToken ct)
     {
@@ -137,11 +152,8 @@ public sealed class BackupCompare(IntegrationHost host, ParentIntegration plugin
             throw new InvalidOperationException($"{snap.ParentName} does not have this file.");
         }
 
-        var parentPath = BackupEndpoints.ParentPath(roots, snap, row.Root, row.Rel) ?? throw new InvalidOperationException("No path on the parent maps to this file.");
-        var parentRoot = snap.Info.Roots
-            .Where(r => parentPath.StartsWith(r.Path.TrimEnd('/') + "/", StringComparison.Ordinal))
-            .MaxBy(r => r.Path.Length) ?? throw new InvalidOperationException($"{parentPath} is in none of {snap.ParentName}'s roots.");
-        return new ParentFile(plugin.Client(settings), snap.ParentName, parentRoot.Id, parentPath[(parentRoot.Path.TrimEnd('/').Length + 1)..], parentPath,
+        var at = Place(settings, snap, row.Root, row.Rel);
+        return new ParentFile(at.Client, at.ParentName, at.ParentRootId, at.ParentRel, at.ParentPath,
             row.Root, row.Rel, row.Mime, row.ParentSize.Value, row.ParentHash, row.Hash, row.HashedAt, row.CorruptAt);
     }
 

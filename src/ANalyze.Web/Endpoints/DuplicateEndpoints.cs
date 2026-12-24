@@ -2,6 +2,7 @@ using ANalyze.Actions;
 using ANalyze.Domain;
 using ANalyze.Infrastructure.Data;
 using ANalyze.Infrastructure.Roots;
+using ANalyze.Scanner;
 using ANalyze.Web.Api;
 using ANalyze.Web.Infrastructure;
 
@@ -120,25 +121,33 @@ public static class DuplicateEndpoints
             }
 
             var name = string.IsNullOrWhiteSpace(body.Name) ? $"{(body.Merge ? "Merge" : "Dedupe")} {Name(other)}, keep {Name(keep)}" : body.Name;
-            try
+            return await PlanEndpoints.Added(() => builder.PlanFolderAsync(body.PlanId, name, picks, body.Op, ct));
+        });
+
+        // Content hashes now for the files the comparison could compare by size only, so it can tell copies from other versions.
+        api.MapPost("/duplicates/compare/hash", (FolderHashBody body, DbSetup database, RootRegistry roots, ScanQueue queue) =>
+        {
+            using var c = database.Open();
+            var (a, b) = (FolderOf(c, body.A, roots), FolderOf(c, body.B, roots));
+            if (a is null || b is null)
             {
-                var r = await builder.PlanFolderAsync(body.PlanId, name, picks, body.Op, ct);
-                return Results.Ok(new { r.Id, r.Name, r.Items, r.Added, r.Replaced });
+                return Results.NotFound();
             }
-            catch (ArgumentException e)
+
+            var (la, lb) = (FilesBelow(c, a, Inner(a, b)).Files, FilesBelow(c, b, Inner(b, a)).Files);
+            // Only a file with one of the same size on the other side can turn out to be a copy.
+            var (sizesA, sizesB) = (la.Select(f => f.Size).ToHashSet(), lb.Select(f => f.Size).ToHashSet());
+            var ids = la.Where(f => sizesB.Contains(f.Size)).Concat(lb.Where(f => sizesA.Contains(f.Size))).Where(f => f.Hash is null && f.Size > 0).Select(f => f.Id).Distinct().ToList();
+            if (ids.Count > 0)
             {
-                return Results.Problem(e.Message, statusCode: 400);
+                queue.Enqueue(new ScanRequest(Reason: "Hashing two folders") { HashFiles = ids });
             }
-            catch (KeyNotFoundException e)
-            {
-                return Results.Problem(e.Message, statusCode: 404);
-            }
-            catch (InvalidOperationException e)
-            {
-                return Results.Problem(e.Message, statusCode: 409);
-            }
+
+            return Results.Ok(new { queued = ids.Count });
         });
     }
+
+    public sealed record FolderHashBody(long A, long B);
 
     /// <param name="Keep">The folder that keeps its files (entry id; a file stands for its folder).</param>
     /// <param name="Other">The folder whose copies go.</param>
@@ -146,20 +155,28 @@ public static class DuplicateEndpoints
     /// <param name="Merge">Also move the files only the other folder has into the kept one, at the same path below it.</param>
     /// <param name="Dir">Only files in this folder below the two.</param>
     /// <param name="Paths">Only these files (paths below the folders).</param>
+    /// <param name="Differing">
+    /// What happens to files at the same path with other content: <c>leave</c> both, keep the version of the <c>keep</c> or <c>other</c>
+    /// folder, the <c>newer</c> or <c>larger</c> one, or <c>both</c> (the other one moves in with " (2)" in its name). The kept folder ends up
+    /// with the chosen version; the one not chosen goes to the trash.
+    /// </param>
+    /// <param name="KeepReplaced">Path template for a version of the kept folder that is replaced, instead of the trash.</param>
     public sealed record FolderPlanBody(long Keep, long Other, ActionOp Op = ActionOp.Trash, bool Moved = true, bool Merge = false, string? Dir = null,
-        IReadOnlyList<string>? Paths = null, int? PlanId = null, string? Name = null);
+        IReadOnlyList<string>? Paths = null, int? PlanId = null, string? Name = null, string? Differing = null, string? KeepReplaced = null);
 
     private static string Name(CompareSide s) => $"{s.Root}/{s.RelPath}".TrimEnd('/');
 
     /// <summary>
     /// What a plan does with the other folder's files (the comparison has the kept folder as a, the other as b; the UI counts by the
     /// same rules, lib/folderDedupe.ts): one whose content the kept folder has, at the same path or elsewhere, is removed; with merge one
-    /// that is nowhere in the kept folder moves there. Hard links to the kept file and empty files have nothing to save.
+    /// that is nowhere in the kept folder moves there; other versions of a file as <see cref="FolderPlanBody.Differing"/> says. Hard links to the kept file and empty files have nothing to save.
     /// </summary>
     private static List<FolderPick> FolderPicks(List<CompareFile> files, CompareSide keep, CompareSide other, FolderPlanBody body)
     {
         var below = string.IsNullOrEmpty(body.Dir?.Trim('/')) ? "" : body.Dir.Trim('/') + "/";
         var only = body.Paths is { } p ? p.ToHashSet(StringComparer.Ordinal) : null;
+        string Target(CompareFile f) => keep.RelPath.Length == 0 ? f.Path : keep.RelPath + "/" + f.Path;
+        static string? Side(long others, long kept) => others > kept ? "other" : others < kept ? "keep" : null;
         var picks = new List<FolderPick>();
         foreach (var f in files)
         {
@@ -179,9 +196,30 @@ public static class DuplicateEndpoints
                     picks.Add(new FolderPick(id, elsewhere, null));
                 }
             }
-            else if (f.State == "extra" && body.Merge && keep.RootId == other.RootId)
+            else if (f.State == "extra" && body.Merge)
             {
-                picks.Add(new FolderPick(id, null, keep.RelPath.Length == 0 ? f.Path : keep.RelPath + "/" + f.Path));
+                picks.Add(new FolderPick(id, null, Target(f)) { MoveRootId = keep.RootId });
+            }
+            else if (f is { State: "differs" or "corrupt", SourceId: { } kept })
+            {
+                // Equally new or large: nothing says which one to take.
+                var choice = body.Differing switch
+                {
+                    "newer" => Side(f.DiskMTime ?? 0, f.SourceMTime ?? 0),
+                    "larger" => Side(f.DiskSize ?? 0, f.Size),
+                    var c => c,
+                };
+                var pick = choice switch
+                {
+                    "keep" => new FolderPick(id, kept, null) { OtherVersion = true },
+                    "other" => new FolderPick(id, null, Target(f)) { MoveRootId = keep.RootId, OnConflict = ConflictPolicy.Overwrite, KeepReplaced = body.KeepReplaced },
+                    "both" => new FolderPick(id, null, Target(f)) { MoveRootId = keep.RootId, OnConflict = ConflictPolicy.Rename },
+                    _ => null,
+                };
+                if (pick is not null)
+                {
+                    picks.Add(pick);
+                }
             }
         }
 

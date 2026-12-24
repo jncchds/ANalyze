@@ -197,8 +197,17 @@ public sealed class ActionItem
     public string? Error { get; set; }
     /// <summary>Where the item went (trash or move target) so it can be undone.</summary>
     public string? UndoPath { get; set; }
-    /// <summary>For Extract: the archive (entry id) the file comes from; <see cref="TargetPath"/> is its path inside the archive.</summary>
+    /// <summary>
+    /// For Extract: the archive (entry id) the file comes from; <see cref="TargetPath"/> is its path inside the archive.
+    /// For a removal (trash or delete): the archive that makes it safe, checked again at apply — with a <see cref="TargetPath"/> the archive still
+    /// holds that file, without one it holds every file of the archive being removed; when it is the removed archive itself, its files must
+    /// still be extracted on disk.
+    /// </summary>
     public long? ArchiveId { get; set; }
+    /// <summary>For Move: the root <see cref="TargetPath"/> is on, when it is not the source's.</summary>
+    public int? TargetRootId { get; set; }
+    /// <summary>For Move: takes the place of the file at the target whatever the plan's policy; that file goes to the trash, or to <see cref="KeepPath"/>.</summary>
+    public bool ReplaceTarget { get; set; }
 }
 
 /// <summary>
@@ -345,6 +354,14 @@ public sealed class ArchiveListing
     public string? Error { get; set; }
     public int Files { get; set; }
     public long FileBytes { get; set; }
+    /// <summary>When every file of the archive was last read and checked against its CRC32 (the archive test).</summary>
+    public long? TestedAt { get; set; }
+    /// <summary>Files the last test found damaged or could not read.</summary>
+    public int BadMembers { get; set; }
+    /// <summary>JSON array of their paths (at most 500).</summary>
+    public string? BadMemberPaths { get; set; }
+    /// <summary>Why the last test could not read the archive (to the end).</summary>
+    public string? TestError { get; set; }
 }
 
 /// <summary>A file inside an archive (folders and links are not stored).</summary>
@@ -358,6 +375,17 @@ public sealed class ArchiveMember
     public long Size { get; set; }
     /// <summary>CRC32 of the content (from the archive's headers, or computed while streaming); null when unknown.</summary>
     public long? Crc { get; set; }
+}
+
+/// <summary>A file the backup server has, inside a backed-up folder, that is not here (written by each backup comparison).</summary>
+public sealed class BackupOnlyFile
+{
+    public long Id { get; set; }
+    /// <summary>Where it would be here.</summary>
+    public int LocalRootId { get; set; }
+    public required string LocalRelPath { get; set; }
+    public long Size { get; set; }
+    public string? Hash { get; set; }
 }
 
 /// <summary>

@@ -241,6 +241,12 @@ export interface PlanItem {
   sourcePath: string
   targetPath?: string
   keepPath?: string
+  /** For a removal: the archive that makes it safe (its own id: its extracted files do). */
+  archiveId?: number
+  /** For a move to another root. */
+  targetRootId?: number
+  /** A move that takes the place of the file at the target. */
+  replaceTarget?: boolean
   isDir: boolean
   expectedSize: number
   included: boolean

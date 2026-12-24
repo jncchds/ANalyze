@@ -18,6 +18,9 @@ public sealed class TestApp : WebApplicationFactory<Program>
     public bool ReadOnly { get; init; }
     public Func<IList<ChatMessage>, string>? AiReply { get; init; }
 
+    /// <summary>Another folder to analyze next to <see cref="Library"/>.</summary>
+    public string? SecondRoot { get; init; }
+
     /// <summary>Extra service registrations (e.g. a fake integration).</summary>
     public Action<IServiceCollection>? ExtraServices { get; init; }
 
@@ -71,6 +74,12 @@ public sealed class TestApp : WebApplicationFactory<Program>
     {
         builder.UseEnvironment("Testing");
         builder.UseSetting("ANalyze:Roots:0", Library);
+        if (SecondRoot is not null)
+        {
+            Directory.CreateDirectory(SecondRoot);
+            builder.UseSetting("ANalyze:Roots:1", SecondRoot);
+        }
+
         builder.UseSetting("ANalyze:DataDir", Data);
         builder.UseSetting("ANalyze:ReadOnly", ReadOnly ? "true" : "false");
         if (Postgres is not null && !UseSqlite)

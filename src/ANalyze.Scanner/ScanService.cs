@@ -14,13 +14,22 @@ namespace ANalyze.Scanner;
 /// <summary>
 /// What to scan: everything, one root, or a folder inside a root. Two lighter jobs share the scan queue (one at a time,
 /// same progress and cancel button): <see cref="PruneIgnored"/> only removes newly ignored entries from the index, and
-/// <see cref="VerifyExtractions"/> only checks those extracted archives against their archives' CRC32s.
+/// the checks (<see cref="IsCheck"/>) only read chosen archives, extracted files or files without a content hash.
 /// </summary>
 public sealed record ScanRequest(int? RootId = null, string? SubPath = null, bool SkipHashing = false, string? Reason = null)
 {
     public bool PruneIgnored { get; init; }
 
     public IReadOnlyList<long>? VerifyExtractions { get; init; }
+
+    /// <summary>Archives (entry ids) to test before any <see cref="VerifyExtractions"/>: every file in them is read (<see cref="ArchiveTester"/>).</summary>
+    public IReadOnlyList<long>? TestArchives { get; init; }
+
+    /// <summary>Files (entry ids) to give a content hash now, e.g. those a folder comparison could compare by size only.</summary>
+    public IReadOnlyList<long>? HashFiles { get; init; }
+
+    /// <summary>Checks chosen files only: no walk, runs next to other shared work.</summary>
+    public bool IsCheck => VerifyExtractions is not null || TestArchives is not null || HashFiles is not null;
 }
 
 /// <summary>
@@ -44,7 +53,7 @@ public sealed class ScanService(
     /// <param name="lockHeld">The caller already holds the job lock alone (a plan rescanning the folders it changed).</param>
     public async Task RunAsync(ScanRequest req, CancellationToken ct, bool lockHeld = false)
     {
-        if (lockHeld && !req.PruneIgnored && req.VerifyExtractions is null)
+        if (lockHeld && !req.PruneIgnored && !req.IsCheck)
         {
             var (id, after) = await WalkAsync(req, ct);
             if (after is not null)
@@ -66,9 +75,9 @@ public sealed class ScanService(
             return;
         }
 
-        if (req.VerifyExtractions is not null)
+        if (req.IsCheck)
         {
-            using (await jobLock.AcquireSharedAsync("checking extractions", ct))
+            using (await jobLock.AcquireSharedAsync("checking files", ct))
             {
                 await RunLightAsync(req, ct);
             }
@@ -227,8 +236,8 @@ public sealed class ScanService(
     /// <summary>Prunes ignored entries or checks extractions: no walk, no scan history row, no "scan completed" event.</summary>
     private async Task RunLightAsync(ScanRequest req, CancellationToken ct)
     {
-        var title = req.PruneIgnored ? "Removing ignored folders" : "Checking extracted archives";
-        var ctx = new ScanContext(board, 0, title, DateTimeOffset.UtcNow, ct, log);
+        var title = req.PruneIgnored ? "Removing ignored folders" : req.HashFiles is not null ? "Hashing chosen files" : req.VerifyExtractions is null ? "Testing archives" : "Checking extracted archives";
+        var ctx = new ScanContext(board, 0, title, DateTimeOffset.UtcNow, ct, log) { OnHashed = processor.Notify };
         string state = JobStates.Completed, message;
         try
         {
@@ -249,8 +258,26 @@ public sealed class ScanService(
             {
                 using var write = database.Open();
                 var rootPaths = roots.All.ToDictionary(r => r.Id, r => r.Path);
-                var (ok, bad) = await new ExtractionVerifier(conn, write, ctx, rootPaths, settings.Current.WorkerThreads()).RunAsync(req.VerifyExtractions!);
-                message = bad > 0 ? $"{bad} extracted files differ from their archive, {ok} match" : $"{ok} extracted files match their archive";
+                var done = new List<string>();
+                if (req.HashFiles is { } files)
+                {
+                    await new ContentHasher(conn, write, ctx, rootPaths, settings.Current.WorkerThreads()).HashAsync(files);
+                    done.Add($"{ctx.Hashed} files hashed");
+                }
+
+                if (req.TestArchives is { } archives)
+                {
+                    var (ok, bad) = await new ArchiveTester(conn, write, ctx, rootPaths).RunAsync(archives);
+                    done.Add(bad > 0 ? $"{bad} archives are damaged, {ok} are fine" : $"{ok} archives can be read completely");
+                }
+
+                if (req.VerifyExtractions is { } extractions)
+                {
+                    var (ok, bad) = await new ExtractionVerifier(conn, write, ctx, rootPaths, settings.Current.WorkerThreads()).RunAsync(extractions);
+                    done.Add(bad > 0 ? $"{bad} extracted files differ from their archive, {ok} match" : $"{ok} extracted files match their archive");
+                }
+
+                message = string.Join("; ", done);
             }
 
             log.LogInformation("{Title}: {Message}", title, message);

@@ -78,8 +78,12 @@ public sealed class ParentIntegration(
         IntegrationHttp.AllowInvalidCertificate(),
     ];
 
-    internal ParentClient Client(IntegrationSettings s) =>
-        new(IntegrationHttp.Create(httpFactory, s), s.Require("url", "parent URL"), s.GetString("token"));
+    internal ParentClient Client(IntegrationSettings s)
+    {
+        var uploads = IntegrationHttp.Create(httpFactory, s);
+        uploads.Timeout = Timeout.InfiniteTimeSpan;
+        return new(IntegrationHttp.Create(httpFactory, s), s.Require("url", "parent URL"), s.GetString("token"), uploads);
+    }
 
     private static string ParentName(IntegrationSettings s) =>
         Uri.TryCreate(s.GetString("url") ?? "", UriKind.Absolute, out var u) ? u.Host : "parent";
@@ -337,6 +341,7 @@ public static class BackupDependencyInjection
         services.AddSingleton<ANalyze.Scanner.IHashListener, BackupHashListener>();
         services.AddHostedService<BackupHashRefresh>();
         services.AddSingleton<BackupCompare>();
+        services.AddSingleton<BackupUpload>();
         services.AddSingleton<ANalyze.Scanner.IBackupSource, BackupRestoreSource>();
         return services.AddIntegration<ParentIntegration>();
     }

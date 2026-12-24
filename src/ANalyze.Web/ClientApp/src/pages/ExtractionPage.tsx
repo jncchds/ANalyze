@@ -1,13 +1,15 @@
 import { useMemo, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router'
+import { Link, useParams } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api } from '../api/client'
-import { useConfig } from '../api/hooks'
-import { fileLabel, place, useExtractionPlan, verified, type Extraction } from '../components/ExtractedArchives'
+import { api, fileUrl } from '../api/client'
+import { TestedPill } from '../components/ArchivePairs'
+import { memberUrl } from '../components/ContentCompare'
+import { ExtractionRemoval, fileLabel, place, type Extraction } from '../components/ExtractedArchives'
 import { FolderCompare, type CompareRow, type CompareText } from '../components/FolderCompare'
-import { useKeepLocal, usePlanAdded, usePlanChoice } from '../components/PlanDialog'
-import { Empty, ErrorBox, Field, Loading, Modal, PageTitle, ShareBar, Stat } from '../components/ui'
-import { leaveOverlay, useEntryPreview, useUrlOverlay } from '../hooks/useUrlState'
+import { PlanDialog } from '../components/PlanDialog'
+import { RepairDialog, repairCounts } from '../components/RepairDialog'
+import { Empty, ErrorBox, Loading, PageTitle, ShareBar, Stat } from '../components/ui'
+import { useEntryPreview, useUrlOverlay } from '../hooks/useUrlState'
 import { bytes, count, date } from '../lib/format'
 
 interface CompareResponse {
@@ -41,10 +43,12 @@ export default function ExtractionPage() {
     enabled: Number.isInteger(id),
   })
   const verify = useMutation({
-    mutationFn: (ids: number[]) => api<{ queued: number }>('/archives/extractions/verify', { method: 'POST', json: { ids } }),
+    mutationFn: (body: { ids: number[]; archives?: boolean }) => api<{ queued: number }>('/archives/extractions/verify', { method: 'POST', json: body }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['jobs'] }),
   })
-  const { plan, into } = useExtractionPlan()
+  const [removing, setRemoving] = useState<'archive' | 'extracted'>()
+  // Ticked files: replaced with the archive's version, or any other action.
+  const [picked, setPicked] = useState<{ rows: CompareRow[]; action: 'repair' | 'plan' }>()
   const repair = useUrlOverlay('repair')
 
   const x = data.data?.extraction
@@ -84,10 +88,6 @@ export default function ExtractionPage() {
   const missingBytes = files.filter((f) => f.state === 'missing').reduce((n, f) => n + f.size, 0)
   const short = files.filter((f) => f.state === 'smaller' || f.state === 'differs')
   const fixable = repairCounts(files)
-  const removeArchive = () => {
-    if (!verified(x) && !confirm('The extracted files have not been checked against the archive yet (or some differ). Create the plan anyway?')) return
-    plan.mutate({ ids: [x.id], remove: 'archive' })
-  }
 
   return (
     <>
@@ -119,10 +119,18 @@ export default function ExtractionPage() {
             <button
               className="btn-secondary"
               disabled={verify.isPending}
-              onClick={() => verify.mutate([x.id])}
+              onClick={() => verify.mutate({ ids: [x.id] })}
               title="Read the extracted files and compare them with the CRC32s stored in the archive"
             >
               Check against archive
+            </button>
+            <button
+              className="btn-secondary"
+              disabled={verify.isPending}
+              onClick={() => verify.mutate({ ids: [x.id], archives: true })}
+              title="Also read every file inside the archive, to know that it can still be extracted (slower)"
+            >
+              Check both sides
             </button>
             <button
               className={x.state === 'complete' ? 'btn-secondary' : 'btn-primary'}
@@ -140,14 +148,14 @@ export default function ExtractionPage() {
             </button>
             <button
               className="btn-secondary"
-              disabled={plan.isPending || !x.matched}
-              onClick={() => plan.mutate({ ids: [x.id], remove: 'extracted' })}
-              title={`Only the files extracted with the same size; files only on disk, cut short or of another size stay. ${into}.`}
+              disabled={!x.matched}
+              onClick={() => setRemoving('extracted')}
+              title="Only the files the archive has too; files only on disk, cut short or different stay"
             >
               Remove extracted copy…
             </button>
             {x.state === 'complete' && (
-              <button className="btn-primary" disabled={plan.isPending} onClick={removeArchive} title={`Every file is extracted. ${into}.`}>
+              <button className="btn-primary" disabled={x.verifiedBad > 0} onClick={() => setRemoving('archive')} title={x.verifiedBad ? 'The check found damaged extracted files: repair them first' : 'Every file is extracted'}>
                 Remove archive…
               </button>
             )}
@@ -155,11 +163,13 @@ export default function ExtractionPage() {
         }
       >
         {name}{' '}
-        {x.state === 'complete' ? <span className="pill-amber align-middle">complete</span> : <span className="pill-muted align-middle">partial</span>}
+        {x.state === 'complete' ? <span className="pill-amber align-middle">complete</span> : <span className="pill-muted align-middle">partial</span>}{' '}
+        <span className="align-middle font-normal">
+          <TestedPill s={x} />
+        </span>
       </PageTitle>
       {verify.data && <p className="mb-3 text-sm muted">{verify.data.queued ? 'Checking the extracted files — progress is shown in the sidebar; this page updates when it is done.' : 'Nothing to check.'}</p>}
       {verify.error && <ErrorBox error={verify.error} />}
-      {plan.error && <ErrorBox error={plan.error} />}
 
       <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-5">
         <div className="card px-4 py-3">
@@ -194,114 +204,47 @@ export default function ExtractionPage() {
         />
       </div>
 
-      <FolderCompare files={files} text={text} defaultShow={x.state === 'partial' ? 'problems' : 'all'} />
+      <FolderCompare
+        files={files}
+        text={text}
+        defaultShow={x.state === 'partial' ? 'problems' : 'all'}
+        sources={(f) => ({
+          a: f.state === 'extra' || x.archive.id == null ? undefined : { label: 'In the archive', url: memberUrl(x.archive.id, f.path), size: f.size },
+          b: f.entryId != null ? { label: 'On disk', url: fileUrl(f.entryId, 'content'), size: f.diskSize ?? 0 } : undefined,
+        })}
+        actions={(rows) => {
+          const inArchive = rows.filter((f) => f.state !== 'extra')
+          const onDisk = rows.filter((f) => f.entryId != null)
+          return (
+            <>
+              {inArchive.length > 0 && (
+                <button className="btn-secondary px-2.5 py-1 text-xs" onClick={() => setPicked({ rows: inArchive, action: 'repair' })} title="Extract these files again: missing ones are created, others replaced">
+                  Use the archive’s version ({count(inArchive.length)})…
+                </button>
+              )}
+              {onDisk.length > 0 && (
+                <button className="btn-secondary px-2.5 py-1 text-xs" onClick={() => setPicked({ rows: onDisk, action: 'plan' })} title="Trash, move or delete these files on disk">
+                  Files on disk ({count(onDisk.length)})…
+                </button>
+              )}
+            </>
+          )
+        }}
+      />
+      {removing && <ExtractionRemoval remove={removing} xs={[x]} onClose={() => setRemoving(undefined)} />}
+      {picked?.action === 'repair' && (
+        <RepairDialog x={x} counts={repairCounts(picked.rows)} checked={checked} paths={picked.rows.map((f) => f.path)} onClose={() => setPicked(undefined)} />
+      )}
+      {picked?.action === 'plan' && (
+        <PlanDialog
+          open
+          onClose={() => setPicked(undefined)}
+          entryIds={picked.rows.map((f) => f.entryId!)}
+          count={picked.rows.length}
+          size={picked.rows.reduce((n, f) => n + (f.diskSize ?? 0), 0)}
+        />
+      )}
       {repair.value && <RepairDialog x={x} counts={fixable} checked={checked} onClose={repair.close} />}
     </>
   )
 }
-
-/** What a repair would extract again, as `POST /archives/extractions/repair` picks it: damaged copies on disk and missing files. */
-function repairCounts(files: CompareRow[]) {
-  const c = { damaged: 0, damagedBytes: 0, missing: 0, missingBytes: 0 }
-  for (const f of files) {
-    if (f.entryId != null && (f.state === 'smaller' || f.state === 'differs' || f.state === 'corrupt')) {
-      c.damaged++
-      c.damagedBytes += f.size
-    } else if (f.state === 'missing') {
-      c.missing++
-      c.missingBytes += f.size
-    }
-  }
-  return c
-}
-
-/**
- * Plans extracting files again from the archive, like replacing damaged files with the backup's copy: damaged copies (cut short,
- * another size, CRC32 differs) go to the trash or are kept (e.g. as `~name`), missing files are created; each file is checked against the
- * archive's size and CRC32 before it takes its place.
- */
-function RepairDialog({ x, counts, checked, onClose }: { x: Extraction; counts: ReturnType<typeof repairCounts>; checked: boolean; onClose: () => void }) {
-  const navigate = useNavigate()
-  const added = usePlanAdded()
-  const config = useConfig()
-  const { existing, field } = usePlanChoice()
-  const keep = useKeepLocal()
-  const [damaged, setDamaged] = useState(counts.damaged > 0)
-  const [missing, setMissing] = useState(counts.missing > 0)
-  const create = useMutation({
-    mutationFn: () =>
-      api<{ id: number }>('/archives/extractions/repair', {
-        method: 'POST',
-        json: { ids: [x.id], damaged, missing, keep: damaged ? (keep.keep ?? undefined) : undefined, planId: existing?.id },
-      }),
-    onSuccess: (p) => {
-      added(p)
-      leaveOverlay(navigate, `/actions/${p.id}`)
-    },
-  })
-  const tokens = config.data?.pathTokens.map((t) => `{${t}}`).join(' ')
-  return (
-    <Modal open onClose={onClose} title="Repair from the archive">
-      <div className="space-y-4">
-        <p className="truncate text-sm muted" title={`${place(x.archive)} → ${place(x.folder)}`}>
-          🗜 {place(x.archive)} → 📁 {place(x.folder)}
-        </p>
-        {field}
-        <Field label="Extract again">
-          <div className="space-y-2 text-sm">
-            <label className="flex items-start gap-2">
-              <input type="checkbox" className="mt-1" checked={damaged} disabled={!counts.damaged} onChange={(e) => setDamaged(e.target.checked)} />
-              <span>
-                <span className="font-semibold">Damaged files</span> — {count(counts.damaged)} · {bytes(counts.damagedBytes)}
-                <span className="block text-xs muted">
-                  Cut short, another size, or another CRC32 than the archive{checked ? '' : ' (run “Check against archive” first to find files with other content)'}.
-                </span>
-              </span>
-            </label>
-            <label className="flex items-start gap-2">
-              <input type="checkbox" className="mt-1" checked={missing} disabled={!counts.missing} onChange={(e) => setMissing(e.target.checked)} />
-              <span>
-                <span className="font-semibold">Missing files</span> — {count(counts.missing)} · {bytes(counts.missingBytes)}
-                <span className="block text-xs muted">Created where the archive puts them, with any missing folders.</span>
-              </span>
-            </label>
-          </div>
-        </Field>
-        {damaged && (
-          <div className="space-y-2 rounded-md bg-surface-2 p-2 text-sm">
-            <label className="flex items-center gap-2">
-              <input type="radio" className="accent-accent" checked={keep.keep === null} onChange={() => keep.setKeep(false)} />
-              The damaged file goes to the trash (the plan can be undone)
-            </label>
-            <label className="flex flex-wrap items-center gap-2">
-              <input type="radio" className="accent-accent" checked={keep.keep !== null} onChange={() => keep.setKeep(true)} />
-              Keep the damaged file as
-              <input
-                className="input w-64 py-1 font-mono"
-                value={keep.template}
-                onChange={(e) => keep.setKeep(true, e.target.value)}
-                onFocus={() => keep.keep === null && keep.setKeep(true)}
-                aria-label="Where the damaged file is kept"
-              />
-            </label>
-            {keep.keep !== null && <p className="text-xs muted">Tokens: {tokens}. An existing name gets “(2)”. Undo puts the damaged file back.</p>}
-          </div>
-        )}
-        <p className="text-sm muted">
-          Each file is checked against the archive’s size and CRC32 before it takes its place; one that does not match is skipped and nothing changes for it. Undo
-          removes the files created and puts the damaged ones back.
-        </p>
-        {create.error && <ErrorBox error={create.error} />}
-        <div className="flex justify-end gap-2">
-          <button className="btn-secondary" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="btn-primary" onClick={() => create.mutate()} disabled={create.isPending || (!damaged && !missing)}>
-            {existing ? `Add to “${existing.name}”` : 'Create plan for review'}
-          </button>
-        </div>
-      </div>
-    </Modal>
-  )
-}
-
