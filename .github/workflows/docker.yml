@@ -3,15 +3,55 @@ name: Docker image and desktop apps
 on:
   push:
     branches: [main]
+    # v<VERSION>-dev on any branch: a development build (see the job "version").
     tags: ["v*"]
   pull_request:
+  # Run by hand on main: a normal build. On any other branch: a development build.
   workflow_dispatch:
+
+# A development tag moved to a newer commit replaces the build still running for the older one. Other builds are left alone.
+concurrency:
+  group: ${{ endsWith(github.ref, '-dev') && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 env:
   IMAGE: jncchds/analyze
 
 jobs:
+  # What this build is published as. Development builds (tag v<VERSION>-dev, or run by hand on a branch) get "-dev" names of
+  # their own and never touch latest, <VERSION> or a real release. The VERSION file itself is not changed.
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      dev: ${{ steps.version.outputs.dev }}
+      name: ${{ steps.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: version
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          dev=false
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            case "$GITHUB_REF_NAME" in
+              "v$version") ;;
+              "v$version-dev") dev=true ;;
+              *)
+                echo "::error::Tag $GITHUB_REF_NAME does not fit VERSION ($version): use v$version-dev for a development build."
+                exit 1 ;;
+            esac
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
+            dev=true
+          fi
+          name="$version"
+          if [[ "$dev" == true ]]; then name="$version-dev"; fi
+          echo "dev=$dev" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,7 +79,7 @@ jobs:
   # One native build per platform, no QEMU: under emulation the arm64 runtime stage's apt-get could not resolve
   # ports.ubuntu.com. Each build pushes its image by digest only; docker-merge then tags both as one multi-platform image.
   docker:
-    needs: test
+    needs: [version, test]
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
@@ -55,10 +95,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Read app version
-        id: version
+      - name: Name the platform
         run: |
-          echo "value=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
           platform='${{ matrix.platform }}'
           echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
 
@@ -74,7 +112,7 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           labels: |
-            org.opencontainers.image.version=${{ steps.version.outputs.value }}
+            org.opencontainers.image.version=${{ needs.version.outputs.name }}
 
       - id: build
         uses: docker/build-push-action@v6
@@ -100,18 +138,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Tags the per-platform images as one multi-platform image (latest, the version, sha-…).
+  # Tags the per-platform images as one multi-platform image (latest, the version, sha-…; development builds: latest-dev and <VERSION>-dev).
   docker-merge:
-    needs: docker
+    needs: [version, docker]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
-
-      - name: Read app version
-        id: version
-        run: echo "value=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@v4
         with:
@@ -133,8 +167,9 @@ jobs:
           tags: |
             # Explicit ref check: {{is_default_branch}} depends on the repo setting at run time and skipped "latest" once.
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=${{ steps.version.outputs.value }}
-            type=sha,prefix=sha-,format=short
+            type=raw,value=latest-dev,enable=${{ needs.version.outputs.dev }}
+            type=raw,value=${{ needs.version.outputs.name }}
+            type=sha,prefix=sha-,format=short,enable=${{ needs.version.outputs.dev != 'true' }}
 
       - name: Create the multi-platform image
         working-directory: ${{ runner.temp }}/digests
@@ -143,7 +178,7 @@ jobs:
           while read -r tag; do args+=(-t "$tag"); done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           for digest in *; do args+=("$IMAGE@sha256:$digest"); done
           docker buildx imagetools create "${args[@]}"
-          docker buildx imagetools inspect "$IMAGE:${{ steps.meta.outputs.version }}"
+          docker buildx imagetools inspect "$IMAGE:${{ needs.version.outputs.name }}"
 
       # Docker Hub's description is the README with its links pointing to GitHub and a link to the repository.
       - name: Prepare the Docker Hub description
@@ -218,9 +253,10 @@ jobs:
 
   # Builds of main publish the apps as the GitHub release v<VERSION>: created (with its tag) the first time a version
   # reaches main, its files replaced by later builds of the same version. Notes come from that version's RELEASE_NOTES.md section.
+  # Development builds do the same with a draft v<VERSION>-dev, which only people who can write to the repository see.
   release:
-    needs: desktop
-    if: github.ref == 'refs/heads/main'
+    needs: [version, desktop]
+    if: github.ref == 'refs/heads/main' || needs.version.outputs.dev == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -240,14 +276,25 @@ jobs:
           merge-multiple: true
 
       - name: Create or update the release
+        env:
+          DEV: ${{ needs.version.outputs.dev }}
+          NAME: ${{ needs.version.outputs.name }}
         run: |
-          version="$(tr -d '[:space:]' < VERSION)"
-          tag="v$version"
-          # The "## v<version> — date" section, without its heading.
-          awk -v h="## $tag " 'index($0, h) == 1 { on = 1; next } on && /^## / { exit } on' RELEASE_NOTES.md > notes.md
+          tag="v$NAME"
+          # The "## v<VERSION> — date" section, without its heading.
+          awk -v h="## v${NAME%-dev} " 'index($0, h) == 1 { on = 1; next } on && /^## / { exit } on' RELEASE_NOTES.md > notes.md
+          create=(--latest)
+          edit=()
+          if [[ "$DEV" == true ]]; then
+            { printf 'Development build of %s (`%s`), not a release.\n\n' "$GITHUB_SHA" "$GITHUB_REF_NAME"; cat notes.md; } > dev.md
+            mv dev.md notes.md
+            # A prerelease, so that it does not become the latest release if someone publishes the draft.
+            create=(--draft --prerelease)
+            edit=(--draft --prerelease --target "$GITHUB_SHA")
+          fi
           if gh release view "$tag" > /dev/null 2>&1; then
-            gh release edit "$tag" --notes-file notes.md
+            gh release edit "$tag" --notes-file notes.md "${edit[@]}"
             gh release upload "$tag" apps/* --clobber
           else
-            gh release create "$tag" apps/* --target "$GITHUB_SHA" --title "ANalyze $version" --notes-file notes.md --latest
+            gh release create "$tag" apps/* --target "$GITHUB_SHA" --title "ANalyze $NAME" --notes-file notes.md "${create[@]}"
           fi

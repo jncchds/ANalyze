@@ -123,6 +123,23 @@ public sealed class RootRegistry(IServiceScopeFactory scopes, IOptions<AnalyzeOp
         return real;
     }
 
+    /// <summary>
+    /// For a path about to be created: throws when a symlink among the folders that exist above it leads out of the root.
+    /// </summary>
+    public static void RequireInside(string rootPath, string fullPath)
+    {
+        var existing = fullPath;
+        while (!Directory.Exists(existing) && Path.GetDirectoryName(existing) is { } up)
+        {
+            existing = up;
+        }
+
+        if (Native.RealPath(existing) is not { } real || !IsUnder(Native.RealPath(rootPath) ?? rootPath, real))
+        {
+            throw new UnauthorizedAccessException("The folder it belongs in is a link that leads out of the root.");
+        }
+    }
+
     /// <summary>True when fullPath is rootPath or below it. Uses the platform separator (Windows: '\', case-insensitive).</summary>
     public static bool IsUnder(string rootPath, string fullPath)
     {

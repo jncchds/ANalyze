@@ -17,7 +17,7 @@ const REFRESH_DELAY_MS = 400
 /** Nothing a job does changes these. */
 const SETTINGS = new Set(['me', 'config', 'settings', 'release-notes', 'host-paths', 'templates', 'rule-test', 'logs'])
 /** Read from the files or folders themselves: refreshed when a job is done, never while one works on the same disks. */
-const FROM_DISK = new Set(['disk', 'hex', 'meta', 'archive', 'backup-hex', 'backup-text'])
+const FROM_DISK = new Set(['disk', 'hex', 'meta', 'archive', 'content', 'content-hex', 'content-text'])
 /** What a walk changes while it runs: folders and their sizes. Searches, duplicates and the rest wait until it is done. */
 const WALKED = new Set(['entry', 'children', 'tree', 'roots', 'summary', 'overview'])
 

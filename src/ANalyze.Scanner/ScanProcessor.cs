@@ -418,7 +418,7 @@ public sealed class ScanProcessor(
         }
     }
 
-    private void Notify(DbConnection conn, IReadOnlyList<long> ids)
+    internal void Notify(DbConnection conn, IReadOnlyList<long> ids)
     {
         foreach (var l in listeners)
         {

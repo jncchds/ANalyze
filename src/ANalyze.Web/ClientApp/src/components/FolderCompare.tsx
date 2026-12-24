@@ -2,8 +2,9 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import clsx from 'clsx'
 import { EntryDrawer } from './EntryDrawer'
 import { badPill, okPill, type FileRow } from './ExtractedArchives'
-import { FilterInput, ShareBar } from './ui'
-import { useEntryPreview, useUrlParam } from '../hooks/useUrlState'
+import { contentKind, ContentCompare, ContentView, type ContentSource } from './ContentCompare'
+import { FilterInput, Modal, ShareBar } from './ui'
+import { useEntryPreview, useUrlOverlay, useUrlParam } from '../hooks/useUrlState'
 import { bytes, count, date } from '../lib/format'
 
 /**
@@ -14,6 +15,9 @@ export interface CompareRow extends FileRow {
   sourceId?: number
   sourceMTime?: number
   elsewhere?: string
+  elsewhereId?: number
+  /** Both sides are hard links to one file. */
+  linked?: boolean
 }
 
 export type CompareState = FileRow['state']
@@ -85,13 +89,32 @@ function buildTree(files: CompareRow[]) {
 }
 
 const ROWS = 500
+const rowKey = (f: CompareRow) => `${f.state}:${f.path}`
 
 /**
  * A source compared with a folder on disk, folder by folder: the source's folder tree with per-folder counts and shares, and the chosen
  * folder's files filtered by state. Shared by the extraction page (archive ↔ extracted folder) and the duplicate folders page (folder ↔ folder).
- * The chosen folder, filter and text filter are in the URL (`dir`, `show`, `q`).
+ * The chosen folder, filter, text filter and the files looked at are in the URL (`dir`, `show`, `q`, `pair`).
+ * `sources` says where the content of a row's two sides comes from, to look at it; `actions` renders what can be done with ticked rows.
  */
-export function FolderCompare({ files, text, defaultShow }: { files: CompareRow[]; text: CompareText; defaultShow: CompareShow }) {
+export function FolderCompare({
+  files,
+  text,
+  defaultShow,
+  sources,
+  actions,
+}: {
+  files: CompareRow[]
+  text: CompareText
+  defaultShow: CompareShow
+  sources?: (f: CompareRow) => { a?: ContentSource; b?: ContentSource }
+  actions?: (rows: CompareRow[]) => ReactNode
+}) {
+  const pair = useUrlOverlay('pair')
+  const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set())
+  // Rows that are gone after a plan or a scan are no longer selected.
+  const selected = useMemo(() => (ticked.size ? files.filter((f) => ticked.has(rowKey(f))) : []), [files, ticked])
+  const looked = pair.value === null ? undefined : files.find((f) => rowKey(f) === pair.value)
   const preview = useEntryPreview()
   const [dir, setDir] = useUrlParam('dir')
   const [showParam, setShow] = useUrlParam('show')
@@ -116,6 +139,12 @@ export function FolderCompare({ files, text, defaultShow }: { files: CompareRow[
       .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   }, [inDir, show, q, problems])
   useEffect(() => setRows(ROWS), [dir, show, q])
+  const allTicked = shown.length > 0 && shown.every((f) => ticked.has(rowKey(f)))
+  const tick = (rows: CompareRow[], on: boolean) => {
+    const next = new Set(ticked)
+    rows.forEach((f) => (on ? next.add(rowKey(f)) : next.delete(rowKey(f))))
+    setTicked(next)
+  }
 
   return (
     <>
@@ -160,6 +189,18 @@ export function FolderCompare({ files, text, defaultShow }: { files: CompareRow[
               </button>
             </div>
           )}
+          {actions && selected.length > 0 && (
+            <div className="mb-2 flex flex-wrap items-center gap-2 rounded-md bg-accent-faint px-2 py-1.5 text-sm">
+              <span>
+                <b>{count(selected.length)}</b> selected
+              </span>
+              <button className="link text-xs" onClick={() => setTicked(new Set())}>
+                clear
+              </button>
+              <span className="flex-1" />
+              {actions(selected)}
+            </div>
+          )}
           {!shown.length ? (
             <p className="py-8 text-center text-sm muted">{show === 'problems' ? text.noProblems.replace('{where}', dir ? ' in this folder' : '') : 'No files for this filter.'}</p>
           ) : (
@@ -167,15 +208,31 @@ export function FolderCompare({ files, text, defaultShow }: { files: CompareRow[
               <table className="w-full text-sm">
                 <thead className="sticky top-0 bg-surface text-left text-xs text-muted">
                   <tr>
-                    <th className="py-1 pr-2 font-medium">File</th>
+                    {actions && (
+                      <th className="py-1 pr-2">
+                        <input type="checkbox" className="accent-accent" checked={allTicked} onChange={(e) => tick(shown, e.target.checked)} title={`Select all ${count(shown.length)} files shown for this filter`} aria-label="Select all" />
+                      </th>
+                    )}
+                    <th className="w-full py-1 pr-2 font-medium">File</th>
                     <th className="py-1 pr-2 text-right font-medium">{text.a}</th>
                     <th className="py-1 pr-2 text-right font-medium">{text.b}</th>
                     <th className="py-1 font-medium">Status</th>
+                    {sources && <th />}
                   </tr>
                 </thead>
                 <tbody>
                   {shown.slice(0, rows).map((f) => (
-                    <FileLine key={`${f.state}:${f.path}`} f={f} dir={dir} label={text.label(f)} onOpen={preview.open} />
+                    <FileLine
+                      key={rowKey(f)}
+                      f={f}
+                      dir={dir}
+                      label={text.label(f)}
+                      onOpen={preview.open}
+                      ticked={actions && ticked.has(rowKey(f))}
+                      onTick={(on) => tick([f], on)}
+                      sides={sources?.(f)}
+                      onLook={() => pair.open(rowKey(f))}
+                    />
                   ))}
                 </tbody>
               </table>
@@ -191,8 +248,24 @@ export function FolderCompare({ files, text, defaultShow }: { files: CompareRow[
           {text.footer(show, shown.length)}
         </section>
       </div>
+      {looked && sources && <PairDialog f={looked} sides={sources(looked)} label={text.label(looked)} onClose={pair.close} />}
       <EntryDrawer preview={preview} list={shown.flatMap((f) => [f.sourceId, f.entryId].filter((id): id is number => id != null))} />
     </>
+  )
+}
+
+/** The content of a row: both sides next to each other, or the one there is. */
+function PairDialog({ f, sides: { a, b }, label, onClose }: { f: CompareRow; sides: { a?: ContentSource; b?: ContentSource }; label: string; onClose: () => void }) {
+  const kind = contentKind(f.path)
+  const only = a ?? b
+  return (
+    <Modal open wide onClose={onClose} title={<span className="font-mono text-sm break-all">{f.path}</span>}>
+      <p className="mb-3 text-sm muted">
+        {label}
+        {a && b ? '' : ` · ${only?.label}`}
+      </p>
+      {a && b ? <ContentCompare a={a} b={b} kind={kind} /> : only ? <ContentView source={only} kind={kind} /> : null}
+    </Modal>
   )
 }
 
@@ -263,15 +336,39 @@ function statePill(f: CompareRow, label: string) {
   return <span className={clsx(cls, 'whitespace-nowrap')}>{label}</span>
 }
 
-function FileLine({ f, dir, label, onOpen }: { f: CompareRow; dir: string; label: string; onOpen: (entryId: number) => void }) {
+function FileLine({
+  f,
+  dir,
+  label,
+  onOpen,
+  ticked,
+  onTick,
+  sides,
+  onLook,
+}: {
+  f: CompareRow
+  dir: string
+  label: string
+  onOpen: (entryId: number) => void
+  /** Absent: rows cannot be selected. */
+  ticked?: boolean
+  onTick: (on: boolean) => void
+  sides?: { a?: ContentSource; b?: ContentSource }
+  onLook: () => void
+}) {
   const rel = dir ? f.path.slice(dir.length + 1) : f.path
   const folder = parentOf(rel)
   const leaf = rel.slice(folder ? folder.length + 1 : 0)
   const inSource = f.state !== 'extra'
   return (
     <tr className="border-t border-line/50 align-top hover:bg-accent-faint/50">
-      <td className="max-w-0 py-1 pr-2">
-        <div className="truncate font-mono text-xs" title={f.target && f.target !== f.path ? `${f.path}\non disk: ${f.target}` : f.path}>
+      {ticked !== undefined && (
+        <td className="py-1 pr-2">
+          <input type="checkbox" className="accent-accent" checked={ticked} onChange={(e) => onTick(e.target.checked)} aria-label={`Select ${f.path}`} />
+        </td>
+      )}
+      <td className="w-full max-w-0 min-w-32 py-1 pr-2">
+        <div className="truncate font-mono text-xs" title={f.target && f.target !== f.path ? `${f.path}\n→ ${f.target}` : f.path}>
           {folder && <span className="muted">{folder}/</span>}
           {leaf}
         </div>
@@ -285,9 +382,9 @@ function FileLine({ f, dir, label, onOpen }: { f: CompareRow; dir: string; label
         {!inSource ? (
           <span className="muted">—</span>
         ) : f.sourceId != null ? (
-          <button className="hover:text-accent" onClick={() => onOpen(f.sourceId!)} title="Open in the file panel">
+          <button className="hover:text-accent" onClick={() => onOpen(f.sourceId!)} title={`${f.sourceMTime ? `Modified ${date(f.sourceMTime)}. ` : ''}Open in the file panel`}>
             {bytes(f.size)}
-            {f.sourceMTime ? <span className="ml-1.5 muted">{date(f.sourceMTime)}</span> : null}
+            {f.sourceMTime ? <span className="ml-1.5 hidden muted 2xl:inline">{date(f.sourceMTime)}</span> : null}
           </button>
         ) : (
           bytes(f.size)
@@ -300,15 +397,27 @@ function FileLine({ f, dir, label, onOpen }: { f: CompareRow; dir: string; label
       </td>
       <td className="py-1 pr-2 text-right text-xs whitespace-nowrap tabular">
         {f.entryId != null ? (
-          <button className="hover:text-accent" onClick={() => onOpen(f.entryId!)} title={`Open ${f.target ?? ''} in the file panel`}>
+          <button className="hover:text-accent" onClick={() => onOpen(f.entryId!)} title={`${f.diskMTime ? `Modified ${date(f.diskMTime)}. ` : ''}Open ${f.target ?? ''} in the file panel`}>
             <span className={clsx(f.diskSize != null && inSource && f.diskSize !== f.size && 'text-danger')}>{bytes(f.diskSize)}</span>
-            {f.diskMTime ? <span className="ml-1.5 muted">{date(f.diskMTime)}</span> : null}
+            {f.diskMTime ? <span className="ml-1.5 hidden muted 2xl:inline">{date(f.diskMTime)}</span> : null}
           </button>
+        ) : f.state !== 'missing' && f.diskSize != null ? (
+          // Inside another archive: nothing indexed to open.
+          bytes(f.diskSize)
         ) : (
           <span className="muted">not there</span>
         )}
       </td>
       <td className="py-1">{statePill(f, label)}</td>
+      {sides && (
+        <td className="py-1 pl-2 text-right">
+          {(sides.a || sides.b) && (
+            <button className="btn-ghost px-1.5 py-0.5 text-xs" onClick={onLook} title={sides.a && sides.b ? 'Both files side by side: image, video, text or bytes' : 'Look at this file'}>
+              {sides.a && sides.b ? 'Compare' : 'View'}
+            </button>
+          )}
+        </td>
+      )}
     </tr>
   )
 }

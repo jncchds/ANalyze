@@ -3,7 +3,7 @@ export type FileKind =
   | 'diskImage' | 'executable' | 'font' | 'database' | 'ebook' | 'model3D' | 'other'
 
 export type CategorySource = 'none' | 'rule' | 'ai' | 'manual'
-export type ActionOp = 'trash' | 'delete' | 'move' | 'hardlink' | 'restore'
+export type ActionOp = 'trash' | 'delete' | 'move' | 'hardlink' | 'restore' | 'extract'
 export type ConflictPolicy = 'skip' | 'rename' | 'overwrite'
 export type PlanStatus = 'draft' | 'running' | 'done' | 'failed' | 'undone' | 'cancelled'
 export type ItemStatus = 'pending' | 'done' | 'skipped' | 'failed' | 'undone'
@@ -241,6 +241,12 @@ export interface PlanItem {
   sourcePath: string
   targetPath?: string
   keepPath?: string
+  /** For a removal: the archive that makes it safe (its own id: its extracted files do). */
+  archiveId?: number
+  /** For a move to another root. */
+  targetRootId?: number
+  /** A move that takes the place of the file at the target. */
+  replaceTarget?: boolean
   isDir: boolean
   expectedSize: number
   included: boolean

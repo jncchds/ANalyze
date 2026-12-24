@@ -9,6 +9,7 @@ const scan: Record<string, string> = {
     'Listing the files inside new or changed archives: zip, rar and 7z from their headers; tar and compressed files (when enabled) by decompressing them once.',
   extractions: 'Looking on all roots for folders that hold the files of each archive (same paths and sizes), completely or partly.',
   checking: 'Reading extracted files and comparing each with the CRC32 its archive stores for it. The archives themselves are not read.',
+  testing: 'Reading every file inside archives and comparing it with the size and CRC32 the archive stores for it, to know that it can still be extracted.',
   pruning: 'Removing files and folders that the ignore list now covers from the index, so they leave every result list.',
   hashing: 'Reading files that have no content fingerprint yet ("Hash every file" is on). Needed to verify backups and notice corruption.',
   duplicates:
@@ -18,6 +19,7 @@ const scan: Record<string, string> = {
 }
 
 const other: Record<string, string> = {
+  sending: 'Sending files the backup lacks to it, one by one. The backup checks each against its content hash and never overwrites anything.',
   apply: 'Carrying out the plan: each item is checked again (still there, same size and date) before it is changed.',
   undo: 'Putting the plan\'s items back where they were.',
   empty: 'Deleting the files in the plan\'s trash for good, one by one. Stopping keeps what is left.',

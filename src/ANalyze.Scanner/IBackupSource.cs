@@ -25,4 +25,11 @@ public interface IBackupSource
     /// reached or no longer has the file.
     /// </summary>
     Task<Stream> OpenAsync(long entryId, CancellationToken ct);
+
+    /// <summary>What the backup knows about files only it has, by the path they would have here; others are left out.</summary>
+    Task<IReadOnlyDictionary<(int RootId, string RelPath), BackupCopy>> FindMissingAsync(IReadOnlyCollection<(int RootId, string RelPath)> files, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyDictionary<(int RootId, string RelPath), BackupCopy>>(new Dictionary<(int RootId, string RelPath), BackupCopy>());
+
+    /// <summary>Streams a file only the backup has (the caller disposes it); fails like <see cref="OpenAsync"/>.</summary>
+    Task<Stream> OpenMissingAsync(int rootId, string relPath, CancellationToken ct) => throw new IOException("The backup does not have this file.");
 }

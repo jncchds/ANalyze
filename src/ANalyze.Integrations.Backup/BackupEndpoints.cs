@@ -13,6 +13,8 @@ internal static class BackupEndpoints
 {
     public sealed record NotBackupBody(string ParentPath, string LocalPath);
 
+    public sealed record SendBody(IReadOnlyList<long>? EntryIds = null, bool AllMissing = false);
+
     public static void Map(RouteGroupBuilder g, ParentIntegration plugin)
     {
         g.MapGet("/summary", async (DbSetup database, RootRegistry roots, SettingsStore settings, IntegrationHost host, CancellationToken ct) =>
@@ -130,6 +132,71 @@ internal static class BackupEndpoints
                 hashCheck = BackupSync.HashCheck(r.IsDBNull(8) ? null : r.GetString(8), r.IsDBNull(9) ? null : r.GetString(9)),
             }, args);
             return new { total = totals.Item1, totalSize = totals.Item2, items };
+        });
+
+        // Files only the parent has (BackupOnlyFiles), largest first.
+        g.MapGet("/extras", async (int? rootId, string? path, string? q, string? sort, int? offset, int? limit, DbSetup database, RootRegistry roots, CancellationToken ct) =>
+        {
+            var snap = await plugin.LoadSnapshotAsync(ct);
+            var p = (path ?? "").Trim('/');
+            var where = "1 = 1" + (rootId is null ? "" : " AND LocalRootId = @r") + (p.Length == 0 ? "" : " AND LocalRelPath >= @from AND LocalRelPath < @to");
+            using var c = database.Open();
+            if (!string.IsNullOrWhiteSpace(q))
+            {
+                where += $" AND LocalRelPath {c.Like()} @q";
+            }
+
+            var args = new (string, object?)[] { ("@r", rootId), ("@from", p + "/"), ("@to", p + "0"), ("@q", "%" + q?.Trim() + "%") };
+            var totals = Db.Query(c, $"SELECT COUNT(*), COALESCE(SUM(Size), 0) FROM BackupOnlyFiles WHERE {where}", r => (r.GetInt64(0), r.GetInt64(1)), args).First();
+            var items = Db.Query(c, $"""
+                SELECT Id, LocalRootId, LocalRelPath, Size, Hash FROM BackupOnlyFiles WHERE {where}
+                ORDER BY {(sort == "path" ? "LocalRootId, LocalRelPath" : "Size DESC, Id")} LIMIT {Math.Clamp(limit ?? 200, 1, 1000)} OFFSET {Math.Max(0, offset ?? 0)}
+                """, r => new
+            {
+                id = r.GetInt64(0),
+                rootId = r.GetInt32(1),
+                relPath = r.GetString(2),
+                parentPath = ParentPath(roots, snap, r.GetInt32(1), r.GetString(2)),
+                size = r.GetInt64(3),
+                hash = r.IsDBNull(4) ? null : r.GetString(4),
+            }, args);
+            return new { total = totals.Item1, totalSize = totals.Item2, items };
+        });
+
+        // Sends files the parent lacks to it (a job): the given ones, or every one in that state.
+        g.MapPost("/send", async (SendBody b, DbSetup database, BackupUpload upload, IntegrationHost host, CancellationToken ct) =>
+        {
+            var settings = await host.LoadAsync(plugin.Id, ct);
+            if (!settings.Enabled)
+            {
+                return Results.Problem("The parent integration is off.", statusCode: 400);
+            }
+
+            try
+            {
+                if (!(await plugin.Client(settings).InfoAsync(ct)).AcceptsFiles)
+                {
+                    return Results.Problem("The parent does not accept files: turn on Settings → \"Accept files from other ANalyze instances\" there.", statusCode: 409);
+                }
+            }
+            catch (Exception e) when (e is HttpRequestException or InvalidOperationException or TaskCanceledException or UriFormatException)
+            {
+                return Results.Problem(e.Message, statusCode: 502);
+            }
+
+            IReadOnlyCollection<long> ids = b.EntryIds ?? [];
+            if (b.AllMissing)
+            {
+                using var c = database.Open();
+                ids = Db.Query(c, $"SELECT EntryId FROM BackupFiles WHERE IsDir = FALSE AND State = '{BackupStates.Missing}'", r => r.GetInt64(0));
+            }
+
+            return upload.Start(ids) switch
+            {
+                null => Results.Problem("Files are being sent already.", statusCode: 409),
+                0 => Results.Problem("None of these files is missing on the backup.", statusCode: 400),
+                var n => Results.Ok(new { queued = n }),
+            };
         });
 
         // How a file differs from its copy on the parent (BackupCompare): start, poll, cancel.

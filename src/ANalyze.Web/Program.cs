@@ -101,6 +101,9 @@ builder.Services.AddDockerIntegration();
 builder.Services.AddBackupIntegration();
 builder.Services.AddSingleton(sp => new PreviewService(analyze.ThumbsDir, sp.GetRequiredService<ILogger<PreviewService>>()));
 builder.Services.AddSingleton<Caches>();
+builder.Services.AddSingleton<MemberCache>();
+builder.Services.AddSingleton<RecentResults>();
+builder.Services.AddScoped<ANalyze.Web.Api.Searcher>();
 builder.Services.AddSingleton<IJobObserver, JobHubObserver>();
 builder.Services.AddHostedService<LogPusher>();
 builder.Services.AddMemoryCache();
@@ -180,11 +183,23 @@ app.MapHealthChecks("/health");
 var api = app.MapGroup("/api/v1");
 api.MapAuthEndpoints();
 var secured = api.MapGroup("").RequireAuthorization(AuthSetup.Policy);
+secured.AddEndpointFilter(async (context, next) =>
+{
+    var result = await next(context);
+    // Anything but a read may change what a search finds (POST /search is a read).
+    if (!HttpMethods.IsGet(context.HttpContext.Request.Method) && !context.HttpContext.Request.Path.Value!.EndsWith("/search", StringComparison.Ordinal))
+    {
+        context.HttpContext.RequestServices.GetRequiredService<RecentResults>().Clear();
+    }
+
+    return result;
+});
 secured.MapSystemEndpoints();
 secured.MapBrowseEndpoints();
 secured.MapFileEndpoints();
 secured.MapDuplicateEndpoints();
 secured.MapArchiveEndpoints();
+secured.MapArchiveCompareEndpoints();
 secured.MapRuleEndpoints();
 secured.MapPlanEndpoints();
 secured.MapInsightEndpoints();

@@ -61,7 +61,9 @@ SQLite (WAL) in /data/analyze.db   — or —   PostgreSQL (ANalyze__Database__P
   complete/partial, `RootId` + `BaseRelPath` + `Strip` = archive path `p` is expected at `BaseRelPath/p` with `Strip` removed from its start,
   `FolderId`/`FolderRelPath` = deepest folder holding the matched files, counts `Matched`/`Missing`/`Smaller`/`Differs`, bytes, `Fingerprint`
   of the matched files' ids/sizes/mtimes, CRC check results `VerifiedAt`/`VerifiedOk`/`VerifiedBad`/`Unverified`/`BadPaths`). No foreign keys:
-  stale rows are dropped by the archives phase, and readers join `Entries`.
+  stale rows are dropped by the archives phase, and readers join `Entries`. `ArchiveListings.TestedAt`/`BadMembers`/`BadMemberPaths`/`TestError`:
+  the last time every file *in* the archive was read and compared with its CRC32 (cleared with the listing when the archive changes).
+- **BackupOnlyFiles** — written by the parent sync: files the backup has inside a backed-up folder that are not here (at most 100,000).
 - **Settings** — key/value JSON: `app` (`AppSettings`), `integration:<id>` (`IntegrationSettings`, secrets encrypted with data protection).
 
 Times are unix seconds in Entries; `DateTimeOffset` columns are stored as binary longs (`DateTimeOffsetToBinaryConverter`, set globally) so
@@ -130,7 +132,7 @@ index (`Detected = 0`, `FullHash IS NULL`, `HashedAt` older than…), so stoppin
 count to the scan's row and raises `Processed` (AI auto-classify; integrations with `IIntegration.SyncAfterProcessing`). At startup
 without a startup scan it queues a pass over everything (no categorizing) that resumes unfinished detection and hashing.
 `IHashListener`s are told the entry ids of every stored hash batch (the backup re-check). `GET /scan/status` says whether a scan walks
-and whether processing runs; `/scan/cancel` stops both.
+and whether processing runs; `/scan/cancel` stops both (`/jobs/{kind}/cancel` stops one, see below).
 
 1. **Walk** (`Walker`): depth-first; per directory it loads existing children by `ParentId`, `lstat`s every name (`Native.LStat` → `statx`),
    inserts new rows, updates changed files (size/mtime/inode/type) and resets their detection and hashes, deletes vanished subtrees,
@@ -184,9 +186,10 @@ they come. Phase names (`walking`, `detecting`, `categorizing`, `archives`, `ext
 light jobs' `checking` and `pruning`) are explained in the UI by
 `ClientApp/src/lib/phases.ts` — keep it in sync when adding a phase.
 
-Two light jobs share the scan queue (one at a time, same progress and cancel; no `ScanRun` row, no `Completed` event; pruning is exclusive, the check shared):
+Light jobs share the scan queue (one at a time, same progress and cancel; no `ScanRun` row, no `Completed` event; pruning is exclusive, the check shared):
 `ScanRequest.VerifyExtractions` (`ExtractionVerifier`: reads each matched file and compares its CRC32 with the archive's — the archive itself
-is never read; files whose size/mtime differ from the index count as unverified) and `ScanRequest.PruneIgnored` (`IgnorePruner`: walks the
+is never read; files whose size/mtime differ from the index count as unverified; with `TestArchives`, `ArchiveTester` first reads every member
+of the archives, phase `testing`), `ScanRequest.HashFiles` ("Hash now" on a folder comparison) and `ScanRequest.PruneIgnored` (`IgnorePruner`: walks the
 `(RootId, RelPath)` index and deletes the outermost entries the ignore list covers, with `EntryMaintenance.DeleteEntry`). `POST /ignore`
 and settings saves that add ignore patterns queue the prune, so ignored items leave every result list at once.
 
@@ -204,18 +207,30 @@ request still in flight (`cancelRefetch: false`). What is refetched when is deci
 `hooks/useJobs.tsx`): during a walk only folders and their sizes; data read from the disk itself (folder listing, hex, metadata, archives) only when a
 job ended; settings never. A new query that a walk should keep current must be added to `WALKED` there.
 
+Every job kind can be stopped on its own: `POST /jobs/{kind}/cancel` (`scan` → `ScanQueue.Cancel`, also dropping queued scans; `processing` →
+`ScanProcessor.Cancel`; `apply` → `PlanQueue`; `trash` → `TrashService`; `ai` → `AiService`; anything else → `JobCancels`), and
+`POST /jobs/cancel` stops every running or queued one and answers `{stopped: [kinds]}`. `JobCancels` (singleton) holds a token source per kind
+for the jobs with no queue of their own: integration syncs (`integration:{id}`, the token reaches the lock wait and `SyncAsync`; a stopped sync
+reports `cancelled` and keeps the previous result) and applying rules (its own kind `rules`, no longer reported as `scan`; a second apply
+while one runs gets 409; rules commit page by page, so a stop keeps what was done). The sidebar's Activity shows a ✕ per job and "Stop all"
+once more than one runs or waits; `/scan/cancel` (walk and processing together) stays for API callers.
+
 Whole-index aggregates (`/overview`, `/insights`, the sidebar's reclaimable space) go through `Caches` (singleton), stale-while-revalidate: a
 phase change only marks values stale; the next request gets the old value at once and starts one background computation per key (at most
 every 60 s, own connection / `DbContext`, not cancelled with the request), and when it is done SignalR sends `refreshed` with the key so the
 UI refetches. Only the very first request for a key waits. `Caches.JsonAsync` (overview, insights, reclaimable space) also keeps the last value in
 `<DataDir>/cache/<key>.json` (used only by the same app version and database), so a restart starts with it; `/summary` leaves `reclaimable` out until
-it is known instead of making the sidebar wait. `/duplicates` without a filter and `/duplicates/folders` are cached with `fresh: true`: while no job
-runs, a stale value is recomputed before answering (at most 5 s), so a finished plan shows at once. The aggregates over all files or a whole root read `Sql.FullScan(c)`
-(`Entries e NOT INDEXED`; nothing extra on PostgreSQL, whose planner scans sequentially by itself): left alone SQLite walks an index on a low-selectivity column (IsDir, RootId, CategoryId, ParentId) and fetches
-every row in index order, random I/O that is many times slower on spinning or busy disks. Insights are counted
+it is known instead of making the sidebar wait. `/duplicates` without a filter
+(`Caches.ArrayAsync`: the groups as raw numbers in `cache/*.bin`) and `/duplicates/folders` are cached with `fresh: true`: while no job runs, a value older
+than the last job is recomputed at once and the request waits for it up to `FreshWait` (0.4 s), so a finished plan usually shows immediately; after that the
+stale value is sent (`updating: true`) and "refreshed" follows. The files of the shown groups are always read live, at most 20 or as many as are shown
+(`members`) per group; `/duplicates/{hash}/members` lists the rest. `RecentResults` keeps what the last searches found (ids and numbers, 32 MB, 2 min),
+never stale: a job's step or end and every changing API request clear it. Insights are counted
 in one pass too: `InsightEndpoints.Condition` writes the `SearchFilter` parts they use as SQL (a test compares every insight with its search). Search
-(`BrowseEndpoints.FindAsync`) reads the table front to back when the filter needs every row (`SearchFilter.NeedsScan`), takes a page from the index of
-the sort column when there are enough matches (`PageFromIndex`), and counts only for the first page (`knownTotal` on the others). The overview computes its breakdowns (totals,
+(`Searcher`) reads the table once per filter, for the ids, sizes and dates of up to 100,000 matches, and keeps them in `RecentResults`: other pages and orders
+then only read the rows they show. The table is read front to back when the filter needs every row (`SearchFilter.NeedsScan`). With more matches, or without a
+filter, only the total is kept and a page comes from the index of the sort column when there are enough matches (`PageFromIndex`). The UI searches while
+typing and aborts the request before; `SqlDialect.InterruptOn` makes that stop the read in SQLite too. The overview computes its breakdowns (totals,
 category, kind, extension, age, size) in one grouped pass, and "heaviest folders" groups by `ParentId` before joining the top 25.
 
 ## Activity log
@@ -242,6 +257,16 @@ kept copy), then:
 - **Trash**: rename into `<root>/.analyze-trash/<planId>/<relPath>`; the scanner ignores that folder at depth 1.
 - **Delete**: remove file or folder.
 - **Move**: create parents (owner copied from the parent folder), `File.Move` (copy+delete across filesystems, owner restored), directory copy fallback.
+  With the Overwrite policy and `keepOverwritten` (a `PathTemplate` on `POST /plans` and `/plans/from-filter`, expanded on the file at the
+  destination by `KeepOverwrittenAt`, " (2)" on clashes), the item's `KeepPath` is where that file is set aside before the move (dropped
+  from the index; its folder rescanned); undo moves the item back, then the kept file to the destination. Only a regular file on disk at
+  planning can be kept; `KeepPath` is cleared at apply when nothing was there.
+  `TargetRootId` moves to another root: copied to a temp name there, hashed on both sides, renamed into place, then the source is removed.
+  `ReplaceTarget` (another version of a file wins in a folder merge): the file at the destination goes to the trash, or to `KeepPath`.
+- **Removals an archive makes safe** (`ActionItem.ArchiveId` on Trash/Delete): an archive whose files stay extracted (`ArchiveId` = its own id), an
+  extracted file that stays in the archive (`TargetPath` = its path there), or an archive another one contains. Right before the removal
+  `CheckArchiveAsync` checks what makes it safe: CRC32 of the extracted files, or that the archive can really give the file back. What one item
+  relies on cannot be removed by a later item of the same run (`relied`), and `MarkConflictsAsync` warns about such pairs in the review.
 - **Hardlink**: `link(keep, tmp)` then atomic rename over the duplicate (same device only).
 - **Restore**: replace a damaged file with the backup's copy through `Scanner.IBackupSource` (implemented by the parent integration,
   `BackupRestoreSource`: `FindAsync` from `BackupFiles`, `DamagedAsync` = corrupt there or `CorruptAt` set, `OpenAsync` streams the parent's
@@ -255,7 +280,21 @@ kept copy), then:
   restore by default). The request's `Destination` of a restore is a `PathTemplate` (e.g. `{relDir}/~{name}`) for keeping the damaged
   file instead of trashing it: expanded into `KeepPath` (same root, " (2)" on clashes with the disk or the plan); apply moves the file
   there (its folder is rescanned, nothing goes to the trash, so such items don't count for trash bins), undo moves it back and drops it
-  from the index.
+  from the index. Without `EntryId` it creates a file only the backup has (`BackupOnlyFiles`, `POST /plans/restore-missing {ids}`); undo deletes it.
+- **Extract**: put an archive's file in place in an extraction (`ActionItem.ArchiveId` = the archive's entry, `TargetPath` = the member's
+  path inside it, `SourcePath` = where it belongs on disk). With `EntryId` it replaces a damaged copy — like Restore: the new file gets
+  the damaged one's owner, mode and mtime, the damaged file goes to the trash or to `KeepPath`, `UpdateContent` stores the new hash,
+  undo is `UndoRestore` — and without one it creates a missing file (folders via `CreateDirectoryLikeParent`, the parent's owner, the
+  archive's date; `ExpectedSize`/`ExpectedMTime` are set after apply, and undo deletes it only while they still match, pruning folders
+  left empty). Before anything on disk changes, the bytes are checked against `ArchiveMembers` (size, CRC32 when listed). `Scanner.
+  ArchiveExtractor` reads the members: zip/rar/7z through one `IArchive` kept open while items come from the same archive; streamed
+  formats (tar, gz…) in one pass per plan run that writes every member the run announced (`Want`) to its temp file. Temp files live in
+  `<root>/.analyze-trash/<planId>/.extracting/` (removed after the run). Plans: `POST /archives/extractions/repair {ids, damaged, missing,
+  force, keep?, paths?, planId?}` → `PlanBuilder.PlanArchiveAsync(ArchivePick…)` (damaged = smaller, differs or in `BadPaths`; `force` also replaces files that look right; a folder or link
+  in the file's place, or something now at a missing file's path, is excluded); the generic plan endpoints refuse `extract`. Trash bins
+  and `undoable` count Extract items that replaced a file. UI: "Repair from archive…" and ticked files on `ExtractionPage`,
+  "Repair…" in the list (`RepairDialog`). `POST /archives/{id}/extract {destination?, rootId?, members?}` plans extracting an archive, or some
+  files of it, anywhere (`ExtractDialog`).
 
 Draft plans grow and change through `PlanBuilder.AddAsync` / `AddDedupeAsync` (both via `MergeAsync`; `planId` on `POST /plans`,
 `/plans/from-filter`, `/plans/restore-damaged`, `/plans/dedupe` and `/archives/extractions/plan`):
@@ -312,9 +351,25 @@ Folder comparison (`DuplicateEndpoints`): `GET /duplicates/compare?a=&b=&hash=` 
 each folder (subtree range, at most 50,000 each, `capped`), paired by relative path — `matched` (same size; `crc` match when both content hashes
 agree, unchecked when one is missing), `corrupt` (same size, other hash), `differs`, `missing` (only in a), `extra` (only in b) — with both entry
 ids and mtimes and `elsewhere` (a path on the other side with the same hash, for one-sided files); when one folder holds the other the outer
-one leaves out the inner subtree; `a`/`b` carry `parentId` (one level up), `copies` the group's files with `hash`. UI `pages/FolderComparePage.tsx`
+one leaves out the inner subtree; `a`/`b` carry `parentId` (one level up), `copies` the group's files with `hash`; `linked` marks two names of one file (hard links).
+`POST /duplicates/compare/plan {keep, other, op: trash|delete|hardlink, moved, merge, dir?, paths?, planId?, name?}` plans what happens to `other`'s files from the
+same comparison (400 when `capped`): `FolderPicks` turns each one whose content `keep` has (same content hash, at the same path or with `moved` anywhere in it)
+into a removal, and with `merge` (also across roots) each file `keep` lacks into a move to the same path below it; hard links, empty copies, and
+size-only matches stay. `differing` = leave (default)|keep|other|newer|larger|both decides about files at the same path with other content; `keepReplaced` is the template
+for a version that is replaced. `POST /duplicates/compare/hash {a, b}` hashes the pairs only matched by size. `PlanBuilder.PlanFolderAsync(FolderPick…)` builds removals like dedupe items (`KeepPath`/`KeepRootId`, `ExpectedHash`, so apply hashes both
+again) and moves with the Skip policy, then creates a draft or merges into `planId`. `lib/folderDedupe.ts` mirrors the rule to show the result beforehand (`FolderDedupeDialog`). UI `pages/FolderComparePage.tsx`
 at `/duplicates/compare` (from a duplicate group's "Compare folders" and a similar-folder pair), built on `components/FolderCompare.tsx`, the
-tree + file list shared with `ExtractionPage` (each page passes its words: filters, labels, column headings, footer).
+tree + file list shared with `ExtractionPage` and `ArchiveComparePage` (each page passes its words: filters, labels, column headings, footer;
+`sources` = where a row's two contents come from, for "Compare"/"View"; `actions` = buttons for the ticked rows).
+Archives against each other (`ArchiveCompareEndpoints`): `GET /archives/overlaps?contained=&id=&limit=` lists pairs sharing files by size + CRC32 whatever the path,
+`GET /archives/compare?a=&b=` compares two by path (one wrapping folder ignored) and tells whether one contains the other (`aInB`, `bInA`),
+`POST /archives/contained/plan {remove, keep, op}` removes the contained one, `POST /archives/test {ids}` tests archives. UI: Duplicates → Archives
+sharing files (`ArchivePairs`), `/duplicates/archive-compare?a=&b=`, and the file panel's archive tab.
+`GET /archives/{id}/member?path=&download=` serves one file from an archive (Range, same type downgrade as `/files/{id}/content`, at most 2 GB) out of
+`MemberCache` (`DataDir/members`, 4 GB, least recently used go first).
+`GET /duplicates/folders?sort=similar&min=&limit=` lists folder
+pairs sharing files (by `ParentId`, each file counted once however many copies the other side has; the 1,000 pairs sharing the most are cached) with `ownFiles`/`ownBytes` per side (files directly
+inside) and `similarity` = shared bytes / the larger side's own bytes; `sort` and `min` work on the cached pairs.
 
 Browse also calls `GET /entries/{id}/disk` (the folder listed on disk now via `ResolveForRead`: names not in the index with lstat data and whether
 they are ignored, plus the count of indexed children gone from disk; `?sub=a/b` lists a folder further down that is not in the index,
@@ -426,9 +481,15 @@ different. It also says which copy is newer and which is likely damaged, and lis
 **Side by side**: the parent serves `GET /api/v1/backup/content?rootId=&path=` (Range supported, always `application/octet-stream`,
 404 `{"missing":true}`); the child proxies it as `GET /integrations/parent/content?entryId=` (`BackupCompare.LocateAsync` finds the
 parent path, Range passed on, typed with the local entry's MIME with the same active-content downgrade as `/files/{id}/content`,
-`nosniff`). UI: `components/BackupCompareView.tsx`, the "Compare with backup" tab of `EntryDrawer` for files whose backup state is
+`nosniff`). UI: `components/ContentCompare.tsx` (any two URLs with Range support: backup copies, files in archives, two folders' files; `contentKind` by
+extension), wrapped by `BackupCompareView.tsx` for the "Compare with backup" tab of `EntryDrawer` for files whose backup state is
 synced or corrupt (the drawer widens). Text: first 1 MB of each, Myers line diff (`diffLines`, gives up past 2000 differing lines);
 bytes: 4 KB pages of both via Range, next/previous difference scans 1 MB steps from both sides.
+
+**Files on one side only**: the sync fills `BackupOnlyFiles` (`GET /integrations/parent/extras`, restored by `POST /plans/restore-missing`).
+`POST /integrations/parent/send {entryIds | allMissing}` sends files the backup lacks (`BackupUpload`, its own job kind `upload`): `PUT
+/backup/content?rootId&path&hash&mtime` per file, checked against the hash before it appears, then `POST /backup/received` has the parent scan
+the folders. The parent refuses unless its `AppSettings.AcceptBackupUploads` is on (off by default), and never overwrites a file.
 
 `EntryDrawer` takes `list` (ids in the page's order) + `onNavigate` for ‹ › and ← / → (ignored while an input or a media element has
 the focus); the open tab stays while stepping.
@@ -496,4 +557,7 @@ not resolve `ports.ubuntu.com`.
 Builds of `main` also set the Docker Hub description (job `docker-merge`): `.github/scripts/dockerhub-readme.mjs` turns `README.md` into it (relative
 links and images → GitHub URLs, `#section` links → the README on GitHub, GitHub alerts → bold labels, a repository link at
 `<!-- dockerhub:github-link -->`, cut at 25,000 bytes) and `peter-evans/dockerhub-description` uploads it; `DOCKERHUB_TOKEN` needs the
-"Read, Write, Delete" scope. Keep README links relative (or absolute) and its images in the repository so both sites show them.
+"Read, Write, Delete" scope. **Development builds:** the tag `v<VERSION>-dev` on any commit, or running the workflow by hand on a branch other than
+main, publishes the images `latest-dev` and `<VERSION>-dev` and a *draft* prerelease `v<VERSION>-dev` with the desktop apps, replaced by later ones of
+the same version; `latest`, `<VERSION>` and real releases are not touched. The job `version` decides this and refuses `v*` tags that do not fit
+`VERSION`; the file itself never gets the suffix, so the app shows the plain version. Keep README links relative (or absolute) and its images in the repository so both sites show them.

@@ -261,15 +261,15 @@ public static class BrowseEndpoints
             return Results.Accepted();
         });
 
-        api.MapGet("/search", async ([AsParameters] SearchQuery query, AnalyzeDbContext db, CancellationToken ct) =>
+        api.MapGet("/search", async ([AsParameters] SearchQuery query, Searcher searcher, AnalyzeDbContext db, CancellationToken ct) =>
         {
-            var (items, total, totalSize) = await FindAsync(db, query.Filter, query.Offset, query.Limit, query.KnownTotal, ct);
+            var (items, total, totalSize) = await searcher.FindAsync(query.Filter, query.Offset, query.Limit, query.KnownTotal, ct);
             return new { items = items.Select(EntryDto.From).ToList(), total, totalSize, annotations = await AnnotationsFor(db, items.Select(i => i.Id).ToList(), ct) };
         });
 
-        api.MapPost("/search", async (SearchFilter filter, int? offset, int? limit, AnalyzeDbContext db, CancellationToken ct) =>
+        api.MapPost("/search", async (SearchFilter filter, int? offset, int? limit, Searcher searcher, CancellationToken ct) =>
         {
-            var (items, total, totalSize) = await FindAsync(db, filter, offset, limit, null, ct);
+            var (items, total, totalSize) = await searcher.FindAsync(filter, offset, limit, null, ct);
             return new Page<EntryDto>(items.Select(EntryDto.From).ToList(), total, totalSize ?? 0);
         });
     }
@@ -329,47 +329,6 @@ public static class BrowseEndpoints
     }
 
     public sealed record AnnotationDto(long EntryId, string Source, string Kind, string Label, string? Detail, string? State, string? Url);
-
-    /// <summary>
-    /// One page of matches with the total. How the table is read matters more than anything else here (SQLite): most filters need
-    /// every row, which is a sequential read; walking an index for them fetches each row from somewhere else on the disk. Only with
-    /// enough matches does the index in sort order find a page after a few rows (see <see cref="SearchFilter.PageFromIndex"/>).
-    /// </summary>
-    private static async Task<(List<Entry> Items, long Total, long? TotalSize)> FindAsync(AnalyzeDbContext db, SearchFilter filter, int? offset, int? limit, long? knownTotal, CancellationToken ct)
-    {
-        var all = db.Entries.AsNoTracking();
-        var extractions = db.ArchiveExtractions.AsNoTracking();
-        var scan = filter.NeedsScan && db.Database.IsSqlite() ? db.Entries.FromSqlRaw("SELECT * FROM Entries NOT INDEXED").AsNoTracking() : all;
-        var (skip, take) = (Math.Max(0, offset ?? 0), Math.Clamp(limit ?? 100, 1, 1000));
-        long total;
-        long? size = null;
-        if (knownTotal is { } known)
-        {
-            total = known;
-        }
-        else
-        {
-            (total, size) = await CountAsync(filter.Apply(scan, extractions, all), filter, ct);
-        }
-
-        if (total <= skip)
-        {
-            return ([], total, size);
-        }
-
-        var sorted = filter.PageFromIndex(total, skip + take);
-        var items = await filter.Order(filter.Apply(sorted ? all : scan, extractions, all), sorted).Skip(skip).Take(take).ToListAsync(ct);
-        return (items, total, size);
-    }
-
-    private static async Task<(long Count, long Size)> CountAsync(IQueryable<Entry> q, SearchFilter f, CancellationToken ct)
-    {
-        var dirs = f.Dirs == true || f.EmptyDirs == true;
-        var agg = await q.GroupBy(_ => 1)
-            .Select(g => new { Count = g.LongCount(), Size = dirs ? g.Sum(e => e.TotalSize) : g.Sum(e => e.Size) })
-            .FirstOrDefaultAsync(ct);
-        return (agg?.Count ?? 0, agg?.Size ?? 0);
-    }
 
     private static TreeNode Expand(System.Data.Common.DbConnection c, TreeNode node, int depth, int maxChildren)
     {

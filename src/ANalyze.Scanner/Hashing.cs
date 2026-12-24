@@ -26,6 +26,22 @@ public static class Hashing
         return (long)h.GetCurrentHashAsUInt64();
     }
 
+    /// <summary>CRC32 of the whole content, as archives store it.</summary>
+    public static async Task<long> Crc32Async(string path, Action<long>? onBytes, CancellationToken ct)
+    {
+        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan | FileOptions.Asynchronous);
+        var crc = new Crc32();
+        var buf = new byte[1 << 20];
+        int n;
+        while ((n = await fs.ReadAsync(buf, ct)) > 0)
+        {
+            crc.Append(buf.AsSpan(0, n));
+            onBytes?.Invoke(n);
+        }
+
+        return crc.GetCurrentHashAsUInt32();
+    }
+
     /// <summary>XxHash128 of the whole content, hex encoded.</summary>
     public static async Task<string> FullHashAsync(string path, Action<long>? onBytes, CancellationToken ct)
     {

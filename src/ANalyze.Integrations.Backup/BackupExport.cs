@@ -12,8 +12,10 @@ namespace ANalyze.Integrations.Backup;
 
 /// <summary>What a parent tells a backup instance about itself.</summary>
 /// <param name="HashAlgorithm">Content hash used in <see cref="ExportFile.H"/>; a child only compares hashes of the same kind.</param>
+/// <param name="AcceptsFiles">Files can be sent to it (<see cref="BackupReceive"/>).</param>
 /// <param name="Now">The parent's clock (unix seconds) when answering: where a child starts reading the hash feed after a sync. Null from older parents.</param>
-public sealed record ExportInfo(string App, string? Version, string Host, string HashAlgorithm, bool HashAllFiles, int VerifyAfterDays, IReadOnlyList<ExportRoot> Roots, long? Now = null);
+public sealed record ExportInfo(string App, string? Version, string Host, string HashAlgorithm, bool HashAllFiles, int VerifyAfterDays, IReadOnlyList<ExportRoot> Roots, long? Now = null,
+    bool AcceptsFiles = false);
 
 /// <param name="Files">Files under the root (from the root folder's totals; symlinks included, partial while a scan walks).</param>
 /// <param name="Hashed">No longer sent (counting it scanned the whole index); left out of the JSON so older children read 0.</param>
@@ -38,11 +40,12 @@ public sealed record ExportPage(IReadOnlyList<ExportFile> Items, string? Next);
 public sealed record HashPage(IReadOnlyList<ExportFile> Items, string? Next, string Cursor);
 
 /// <summary>
-/// Read-only API another ANalyze uses to compare its backup with this instance (the parent): <c>GET /api/v1/backup/info</c>,
+/// API another ANalyze uses to compare its backup with this instance (the parent): <c>GET /api/v1/backup/info</c>,
 /// <c>GET /api/v1/backup/files?rootId=&amp;after=&amp;limit=</c> (files and folders of one root in path order, paged by path) and
 /// <c>GET /api/v1/backup/hashes?rootId=&amp;after=&amp;limit=</c> (files of one root hashed after a cursor "hashedAt:id", oldest first) and
 /// <c>GET /api/v1/backup/probe</c> (block fingerprints of one file, to explain how a copy differs: <see cref="MapBackupProbe"/>) and
-/// <c>GET /api/v1/backup/content</c> (one file's bytes, to show the copies side by side: <see cref="MapBackupContent"/>).
+/// <c>GET /api/v1/backup/content</c> (one file's bytes, to show the copies side by side: <see cref="MapBackupContent"/>). All of these only read;
+/// <see cref="BackupReceive"/> lets a child add files when this instance allows it.
 /// Protected like the rest of the API; a child authenticates with <c>ANalyze__ApiToken</c>.
 /// </summary>
 public static class BackupExport
@@ -55,6 +58,7 @@ public static class BackupExport
         var g = api.MapGroup("/backup");
         g.MapBackupProbe();
         g.MapBackupContent();
+        g.MapBackupReceive();
 
         g.MapGet("/info", (DbSetup database, RootRegistry roots, SettingsStore settings) =>
         {
@@ -67,7 +71,7 @@ public static class BackupExport
                     var n = Db.Query(c, "SELECT FileCount, TotalSize FROM Entries WHERE RootId = @r AND RelPath = ''",
                         x => (Files: x.GetInt64(0), Size: x.GetInt64(1)), ("@r", r.Id)).FirstOrDefault();
                     return new ExportRoot(r.Id, r.Path, r.Name, n.Files, n.Size, null, r.LastScanAt);
-                }).ToList(), DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                }).ToList(), DateTimeOffset.UtcNow.ToUnixTimeSeconds(), s.AcceptBackupUploads);
         });
 
         // Keyset paging on the (RootId, HashedAt) index; the cursor is "hashedAt:id" of the last file returned.

@@ -53,6 +53,12 @@ public sealed record AppSettings
     /// <summary>Most data re-read for verification per scan, in GB; 0 = no limit.</summary>
     public int VerifyMaxGb { get; init; } = 200;
 
+    /// <summary>
+    /// Another ANalyze that uses this one as its backup may add files its backup lacks (never change or delete any). Off unless chosen:
+    /// everything else a child does here only reads.
+    /// </summary>
+    public bool AcceptBackupUploads { get; init; }
+
     /// <summary>List archives during scans and look for folders where their files were extracted.</summary>
     public bool FindExtractedArchives { get; init; } = true;
 

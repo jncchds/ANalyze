@@ -1,11 +1,13 @@
 import { useState } from 'react'
-import { Link, useNavigate } from 'react-router'
+import { Link } from 'react-router'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api/client'
 import { Empty, ErrorBox, FilterInput, Loading, Stat } from './ui'
-import { usePlanAdded, usePlanTarget } from './PlanDialog'
+import { ArchiveRemovalDialog } from './ArchiveRemovalDialog'
+import { TestedPill } from './ArchivePairs'
+import { RepairDialog } from './RepairDialog'
 import { useScope } from '../hooks/useScope'
-import { leaveOverlay, useUrlNumber, useUrlParam } from '../hooks/useUrlState'
+import { useUrlNumber, useUrlParam } from '../hooks/useUrlState'
 import { bytes, count, date } from '../lib/format'
 
 export interface Place {
@@ -36,6 +38,10 @@ export interface Extraction {
   verifiedOk: number
   verifiedBad: number
   unverified: number
+  /** The archive itself: when all of it was last read, and what was damaged. */
+  testedAt?: number
+  badMembers: number
+  testError?: string
   /** Every extraction into this folder: one per identical copy of the archive. */
   ids: number[]
 }
@@ -133,7 +139,7 @@ export function ExtractedArchives() {
     placeholderData: keepPreviousData,
   })
   const verify = useMutation({
-    mutationFn: (body: { ids?: number[]; state?: string; rootId?: number }) => api<{ queued: number }>('/archives/extractions/verify', { method: 'POST', json: body }),
+    mutationFn: (body: { ids?: number[]; state?: string; rootId?: number; archives?: boolean }) => api<{ queued: number }>('/archives/extractions/verify', { method: 'POST', json: body }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['jobs'] }),
   })
   const d = list.data
@@ -194,7 +200,7 @@ export function ExtractedArchives() {
       ) : (
         <div className="space-y-3">
           {d.items.map((g) => (
-            <ArchiveCard key={g.archive.id} g={g} open={open} onToggle={(id) => setOpen(open === id ? -1 : id)} onVerify={(ids) => verify.mutate({ ids })} />
+            <ArchiveCard key={g.archive.id} g={g} open={open} onToggle={(id) => setOpen(open === id ? -1 : id)} onVerify={(ids, archives) => verify.mutate({ ids, archives })} />
           ))}
           <div className="flex items-center justify-center gap-3">
             <button className="btn-secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>
@@ -213,32 +219,43 @@ export function ExtractedArchives() {
   )
 }
 
-/** Plans that trash archives (complete extractions only) or the extracted copies of their files, then opens the plan. */
-export function useExtractionPlan() {
-  const navigate = useNavigate()
-  const added = usePlanAdded()
-  // Settings → "Plan buttons add to": a new plan, or the draft changed last (files it has get the new action).
-  const { fallback } = usePlanTarget()
-  const into = fallback ? `Adds to the draft plan “${fallback.name}”` : 'Creates a new draft plan'
-  const plan = useMutation({
-    mutationFn: ({ ids, remove }: { ids: number[]; remove: 'archive' | 'extracted' }) =>
-      api<{ id: number }>('/archives/extractions/plan', { method: 'POST', json: { ids, remove, op: 'trash', planId: fallback?.id } }),
-    onSuccess: (p) => {
-      added(p)
-      leaveOverlay(navigate, `/actions/${p.id}`)
-    },
-  })
-  return { plan, into }
+/** Plans removing archives (their extracted files stay) or extracted copies (the archive stays), saying what has not been checked. */
+export function ExtractionRemoval({ remove, xs, onClose }: { remove: 'archive' | 'extracted'; xs: Extraction[]; onClose: () => void }) {
+  const warnings =
+    remove === 'archive'
+      ? xs.some(verified)
+        ? []
+        : ['The extracted files have not all been compared with the archive’s CRC32s: use “Check against archive” first to be sure they are complete.']
+      : [
+          ...(xs.some((x) => x.testedAt == null) ? ['Nobody has checked yet that the archive can still be extracted: “Check both sides” reads every file in it.'] : []),
+          ...(xs.some((x) => x.badMembers > 0 || x.testError) ? ['The test found damage in the archive: files it can no longer give back are left out.'] : []),
+        ]
+  return (
+    <ArchiveRemovalDialog
+      title={remove === 'archive' ? 'Remove the archive' : 'Remove the extracted copy'}
+      what={
+        remove === 'archive'
+          ? `Every file of ${place(xs[0].archive)} is extracted in ${place(xs[0].folder)} and stays there.`
+          : `${count(xs[0].matched)} files in ${place(xs[0].folder)} are in ${place(xs[0].archive)}. Files that are not, or that differ, stay.`
+      }
+      url="/archives/extractions/plan"
+      body={{ ids: xs.flatMap((x) => (remove === 'archive' ? (x.ids ?? [x.id]) : [x.id])), remove }}
+      warnings={warnings}
+      onClose={onClose}
+    />
+  )
+}
+
+/** The repair dialog from the list, which knows the counts but not the files. */
+function RepairById({ x, onClose }: { x: Extraction; onClose: () => void }) {
+  const counts = { damaged: x.smaller + x.differs + x.verifiedBad, damagedBytes: 0, missing: x.missing, missingBytes: 0 }
+  return <RepairDialog x={x} counts={counts} checked={x.verifiedAt != null} onClose={onClose} />
 }
 
 /** One archive with every folder it was found extracted to. */
-function ArchiveCard({ g, open, onToggle, onVerify }: { g: ArchiveGroup; open: number | null; onToggle: (id: number) => void; onVerify: (ids: number[]) => void }) {
-  const { plan, into } = useExtractionPlan()
+function ArchiveCard({ g, open, onToggle, onVerify }: { g: ArchiveGroup; open: number | null; onToggle: (id: number) => void; onVerify: (ids: number[], archives?: boolean) => void }) {
+  const [removing, setRemoving] = useState<'archive' | Extraction>()
   const complete = g.extractions.filter((x) => x.state === 'complete')
-  const removeArchive = () => {
-    if (!complete.some(verified) && !confirm('The extracted files have not been checked against the archive yet (or some differ). Create the plan anyway?')) return
-    plan.mutate({ ids: complete.flatMap((x) => x.ids), remove: 'archive' })
-  }
   const many = g.extractions.length > 1
   const copies = g.copies.length
   return (
@@ -268,8 +285,13 @@ function ArchiveCard({ g, open, onToggle, onVerify }: { g: ArchiveGroup; open: n
             Check all
           </button>
         )}
+        {copies > 1 && g.hash && (
+          <Link className="btn-secondary px-2.5 py-1 text-xs" to={`/duplicates?dedupe=${g.hash}`} title="Keep one copy of the archive and remove the others">
+            Keep one archive…
+          </Link>
+        )}
         {complete.length > 0 && (
-          <button className="btn-secondary px-2.5 py-1 text-xs" disabled={plan.isPending} onClick={removeArchive} title={`${copies > 1 ? 'Every copy of the archive. ' : ''}${into}.`}>
+          <button className="btn-secondary px-2.5 py-1 text-xs" disabled={!complete.some((x) => !x.verifiedBad)} onClick={() => setRemoving('archive')} title={complete.some((x) => !x.verifiedBad) ? 'Plans removing the archive; the extracted files stay' : 'The check found damaged extracted files: repair them first'}>
             {copies > 1 ? `Remove all ${count(copies)} archives…` : 'Remove archive…'}
           </button>
         )}
@@ -281,15 +303,17 @@ function ArchiveCard({ g, open, onToggle, onVerify }: { g: ArchiveGroup; open: n
             x={x}
             many={many}
             open={open === x.id}
-            busy={plan.isPending}
             onToggle={() => onToggle(x.id)}
-            onVerify={() => onVerify(x.ids)}
-            into={into}
-            onRemoveCopy={() => plan.mutate({ ids: [x.id], remove: 'extracted' })}
+            onVerify={(archives) => onVerify(x.ids, archives)}
+            onRemoveCopy={() => setRemoving(x)}
           />
         ))}
       </div>
-      {plan.error && <ErrorBox error={plan.error} />}
+      {removing === 'archive' ? (
+        <ExtractionRemoval remove="archive" xs={complete.filter((x) => !x.verifiedBad)} onClose={() => setRemoving(undefined)} />
+      ) : (
+        removing && <ExtractionRemoval remove="extracted" xs={[removing]} onClose={() => setRemoving(undefined)} />
+      )}
     </div>
   )
 }
@@ -299,8 +323,6 @@ function ExtractionRow({
   x,
   many,
   open,
-  busy,
-  into,
   onToggle,
   onVerify,
   onRemoveCopy,
@@ -308,13 +330,13 @@ function ExtractionRow({
   x: Extraction
   many: boolean
   open: boolean
-  busy: boolean
-  into: string
   onToggle: () => void
-  onVerify: () => void
+  onVerify: (archives?: boolean) => void
   onRemoveCopy: () => void
 }) {
   const complete = x.state === 'complete'
+  const [repair, setRepair] = useState(false)
+  const broken = x.missing + x.smaller + x.differs + x.verifiedBad > 0
   return (
     <div className="py-2 first:pt-0 last:pb-0">
       <div className="flex flex-wrap items-start gap-3 text-sm">
@@ -349,6 +371,7 @@ function ExtractionRow({
               ✓ {count(x.verifiedOk)} same CRC32{x.unverified ? ` · ${count(x.unverified)} not checkable` : ''}
             </span>
           )}
+          <TestedPill s={x} />
         </div>
       </div>
       <div className="mt-2 flex flex-wrap gap-2">
@@ -364,13 +387,22 @@ function ExtractionRow({
         >
           {complete ? 'Compare…' : 'Compare with archive'}
         </Link>
-        <button className="btn-secondary px-2.5 py-1 text-xs" onClick={onVerify} title="Read the extracted files and compare them with the CRC32s stored in the archive">
+        <button className="btn-secondary px-2.5 py-1 text-xs" onClick={() => onVerify()} title="Read the extracted files and compare them with the CRC32s stored in the archive">
           {many ? 'Check this copy' : 'Check against archive'}
         </button>
-        <button className="btn-secondary px-2.5 py-1 text-xs" disabled={busy} onClick={onRemoveCopy} title={`Only the files that came from the archive; other files in the folder stay. ${into}.`}>
+        <button className="btn-secondary px-2.5 py-1 text-xs" onClick={() => onVerify(true)} title="Also read every file inside the archive, to know that it can still be extracted (slower)">
+          Check both sides
+        </button>
+        {broken && (
+          <button className="btn-secondary px-2.5 py-1 text-xs" onClick={() => setRepair(true)} title="Extract the missing and damaged files again">
+            Repair…
+          </button>
+        )}
+        <button className="btn-secondary px-2.5 py-1 text-xs" disabled={!x.matched} onClick={onRemoveCopy} title="Only the files that came from the archive and are the same there; other files in the folder stay">
           {many ? 'Remove this copy…' : 'Remove extracted copy…'}
         </button>
       </div>
+      {repair && <RepairById x={x} onClose={() => setRepair(false)} />}
       {open && <ExtractionFiles id={x.id} complete={complete} checked={x.verifiedAt != null && x.verifiedBad === 0 && x.unverified === 0} />}
     </div>
   )

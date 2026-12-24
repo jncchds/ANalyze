@@ -9,9 +9,10 @@ namespace ANalyze.Web.Endpoints;
 public static class PlanEndpoints
 {
     // PlanId: add to that draft plan instead of creating one. Destination of a restore: where the local file is kept (null = trash).
-    public sealed record FilterPlanBody(SearchFilter Filter, ActionOp Op, string? Destination, ConflictPolicy? Conflict, string? Name, int? TemplateId, int? PlanId);
+    // KeepOverwritten: with the Overwrite policy, where a move keeps the file it overwrites (template, e.g. "{relDir}/~{name}"; null = lost).
+    public sealed record FilterPlanBody(SearchFilter Filter, ActionOp Op, string? Destination, ConflictPolicy? Conflict, string? Name, int? TemplateId, int? PlanId, string? KeepOverwritten = null);
 
-    public sealed record ManualPlanBody(long[] EntryIds, ActionOp Op, string? Destination, ConflictPolicy? Conflict, string? Name, int? TemplateId, int? PlanId);
+    public sealed record ManualPlanBody(long[] EntryIds, ActionOp Op, string? Destination, ConflictPolicy? Conflict, string? Name, int? TemplateId, int? PlanId, string? KeepOverwritten = null);
 
     /// <summary>Every damaged file; any action (restore by default).</summary>
     public sealed record DamagedPlanBody(string? Name, ActionOp? Op, string? Destination, ConflictPolicy? Conflict, int? TemplateId, int? PlanId);
@@ -19,12 +20,14 @@ public static class PlanEndpoints
     /// <summary>A dedupe plan (<see cref="DedupePlanRequest"/>), or its items added to the draft plan <c>PlanId</c>.</summary>
     public sealed record DedupePlanBody(
         string? Name, DedupeKeep Keep, ActionOp Op, IReadOnlyList<string>? PreferredFolders, IReadOnlyList<string>? Hashes, int? RootId, string? PathPrefix,
-        long MinSize = 0, int? PlanId = null);
+        long MinSize = 0, int? PlanId = null, IReadOnlyList<long>? KeepIds = null);
 
     public sealed record ItemsBody(long[]? Ids, bool Included, string? Filter);
 
     /// <summary>Gives items (by id, or the ones a filter shows) another action.</summary>
     public sealed record ChangeItemsBody(long[]? Ids, string? Filter, string? Q, ActionOp Op, string? Destination, int? TemplateId);
+
+    public sealed record MissingPlanBody(IReadOnlyList<long> Ids, int? PlanId = null, string? Name = null);
 
     public static void MapPlanEndpoints(this RouteGroupBuilder api)
     {
@@ -69,7 +72,7 @@ public static class PlanEndpoints
             var total = await items.CountAsync(ct);
             var page = await items.OrderBy(i => i.SourcePath).Skip(Math.Max(0, offset ?? 0)).Take(Math.Clamp(limit ?? 200, 1, 2000)).ToListAsync(ct);
             var all = db.ActionItems.AsNoTracking().Where(i => i.PlanId == id);
-            var inTrash = all.Where(i => i.Status == ItemStatus.Done && (i.Op == ActionOp.Trash || (i.Op == ActionOp.Restore && i.KeepPath == null)));
+            var inTrash = all.Where(PlanBuilder.InTrash);
             var summary = new
             {
                 items = await all.CountAsync(ct),
@@ -80,7 +83,7 @@ public static class PlanEndpoints
                 skipped = await all.CountAsync(i => i.Status == ItemStatus.Skipped, ct),
                 failed = await all.CountAsync(i => i.Status == ItemStatus.Failed, ct),
                 undone = await all.CountAsync(i => i.Status == ItemStatus.Undone, ct),
-                undoable = await all.CountAsync(i => i.Status == ItemStatus.Done && (i.Op == ActionOp.Trash || i.Op == ActionOp.Move || i.Op == ActionOp.Restore), ct),
+                undoable = await all.CountAsync(i => i.Status == ItemStatus.Done && (i.Op == ActionOp.Trash || i.Op == ActionOp.Move || i.Op == ActionOp.Restore || i.Op == ActionOp.Extract), ct),
                 // What this plan's trash holds (0 once emptied); trashPending: queued or being emptied now.
                 trashItems = plan.TrashPurgedAt is null ? await inTrash.CountAsync(ct) : 0,
                 trashBytes = plan.TrashPurgedAt is null ? await inTrash.SumAsync(i => (long?)i.ExpectedSize, ct) ?? 0 : 0,
@@ -96,7 +99,7 @@ public static class PlanEndpoints
         api.MapPost("/plans", async (ManualPlanBody b, PlanBuilder builder, AnalyzeDbContext db, CancellationToken ct) =>
         {
             var (op, dest, conflict) = await FromTemplateAsync(db, b.TemplateId, b.Op, b.Destination, b.Conflict, ct);
-            return await Run(builder, b.PlanId, new ManualPlanRequest(b.Name, op, b.EntryIds, dest, conflict, b.TemplateId is null ? PlanSource.Manual : PlanSource.Template), ct);
+            return await Run(builder, b.PlanId, new ManualPlanRequest(b.Name, op, b.EntryIds, dest, conflict, b.TemplateId is null ? PlanSource.Manual : PlanSource.Template, b.KeepOverwritten), ct);
         });
 
         // Another action for some items of a draft plan: they are planned again from their entries.
@@ -123,13 +126,32 @@ public static class PlanEndpoints
                 return Results.Problem($"The filter matches more than {PlanBuilder.MaxItems} items; narrow it down.", statusCode: 400);
             }
 
-            return await Run(builder, b.PlanId, new ManualPlanRequest(b.Name, op, ids, dest, conflict, PlanSource.Insight), ct);
+            return await Run(builder, b.PlanId, new ManualPlanRequest(b.Name, op, ids, dest, conflict, PlanSource.Insight, b.KeepOverwritten), ct);
         });
 
         api.MapPost("/plans/dedupe", async (DedupePlanBody b, PlanBuilder builder, CancellationToken ct) =>
         {
-            var req = new DedupePlanRequest(b.Name, b.Keep, b.Op, b.PreferredFolders, b.Hashes, b.RootId, b.PathPrefix, b.MinSize);
+            var req = new DedupePlanRequest(b.Name, b.Keep, b.Op, b.PreferredFolders, b.Hashes, b.RootId, b.PathPrefix, b.MinSize, b.KeepIds);
             return await Run(b.PlanId, () => builder.CreateDedupeAsync(req, ct), id => builder.AddDedupeAsync(id, req, ct));
+        });
+
+        // Files only the backup has, created here again (draft plan). Ids are those of /integrations/parent/extras.
+        api.MapPost("/plans/restore-missing", async (MissingPlanBody b, PlanBuilder builder, AnalyzeDbContext db, IEnumerable<ANalyze.Scanner.IBackupSource> backups, CancellationToken ct) =>
+        {
+            var files = new List<(int RootId, string RelPath)>();
+            foreach (var chunk in b.Ids.Distinct().Chunk(1000))
+            {
+                files.AddRange((await db.BackupOnlyFiles.AsNoTracking().Where(f => chunk.Contains(f.Id)).Select(f => new { f.LocalRootId, f.LocalRelPath }).ToListAsync(ct))
+                    .Select(f => (f.LocalRootId, f.LocalRelPath)));
+            }
+
+            var picks = new List<BackupPick>();
+            foreach (var source in backups)
+            {
+                picks.AddRange((await source.FindMissingAsync(files, ct)).Select(f => new BackupPick(f.Key.RootId, f.Key.RelPath, f.Value.Size, f.Value.Location)));
+            }
+
+            return await Added(() => builder.PlanBackupOnlyAsync(b.PlanId, b.Name, picks, ct));
         });
 
         // Every file the backup comparison found damaged here, replaced with the backup's copy by default (draft plan for review).
@@ -238,7 +260,7 @@ public static class PlanEndpoints
                 return Results.Problem("The plan is running", statusCode: 409);
             }
 
-            var hasTrash = plan.TrashPurgedAt is null && await db.ActionItems.AnyAsync(i => i.PlanId == id && (i.Op == ActionOp.Trash || (i.Op == ActionOp.Restore && i.KeepPath == null)) && i.Status == ItemStatus.Done, ct);
+            var hasTrash = plan.TrashPurgedAt is null && await db.ActionItems.Where(i => i.PlanId == id).AnyAsync(PlanBuilder.InTrash, ct);
             if (hasTrash)
             {
                 return Results.Problem("Empty this plan's trash first (or undo it)", statusCode: 409);
@@ -309,6 +331,9 @@ public static class PlanEndpoints
 
         return (op, dest, conflict ?? ConflictPolicy.Rename);
     }
+
+    /// <summary>Answers what a builder made or added to, or why it could not.</summary>
+    public static Task<IResult> Added(Func<Task<PlanAddResult>> plan) => Run(0, () => throw new InvalidOperationException(), _ => plan());
 
     /// <summary>Creates a plan, or adds to the draft plan <paramref name="planId"/>.</summary>
     private static Task<IResult> Run(PlanBuilder builder, int? planId, ManualPlanRequest req, CancellationToken ct) =>

@@ -1,5 +1,34 @@
 # Release Notes
 
+## v0.1.17 — 2026-12-24
+
+- feat: Search looks for the name while you type; a search you typed past is stopped, on the server too
+- feat: other orders and further pages of a search come from memory instead of reading the whole index again, and more results load by themselves when you scroll to the end
+- feat: Duplicates opens without waiting for a recount (it follows by itself), also after a restart; pages of a filtered list come from memory, and the next page is fetched when the pointer is on the button
+- feat: a duplicate group shows its first 8 copies and "Show all" for the rest, so small files with thousands of copies no longer slow the page down
+- feat: "Compare folders" can deduplicate the two folders: choose which one keeps its files, and their copies in the other (or in one subfolder) are trashed, hard-linked or deleted through a plan you review, or merge them: the files only the other folder has also move into the kept one; files that differ or are not hashed yet stay
+- fix: Duplicates could wait 5 seconds after a scan and still show the old list
+- fix: "Similar folders" could take minutes when one file had thousands of copies
+- fix: file names in "Compare folders" and "Compare with archive" are no longer cut to a few letters
+- fix: the filter boxes on the Search page could appear several times
+- fix: every job in the sidebar's Activity can be stopped on its own with its ✕ — a scan, processing, a plan being applied, emptying the trash, an integration sync, applying rules and an AI run; before, the only button stopped the scan and the processing together, a plan or the trash could only be stopped from their own pages, and integration syncs and applying rules could not be stopped at all. "Stop all" stops everything listed once more than one job runs or waits
+- fix: applying rules shows as its own job ("Applying rules") instead of taking the scan's place in the sidebar, and pressing it again while it runs is refused instead of starting a second pass
+- feat: Duplicates → Similar folders says how alike each pair is ("92% alike": shared bytes of the larger folder's own files) with each folder's file count and size, sorts by most shared space or most alike, and filters to pairs at least half the same, near copies (90%+) or the same files
+- fix: Similar folders no longer counts a file twice when the other folder holds several copies of it
+- feat: "Repair from archive…" on an extracted archive's comparison page extracts files again from the archive into a draft plan: damaged copies (cut short, another size, or another CRC32 after "Check against archive") and missing files (with any missing folders). Like replacing damaged files with the backup's copy, the damaged file goes to the trash or is kept (as `~name` by default, any path template); every file is checked against the archive's size and CRC32 before it takes its place, and undo removes the created files and puts the damaged ones back. A tar or .gz is decompressed once for all the files a plan takes from it
+- feat: a move that overwrites (policy "Overwrite") keeps the file it replaces, renamed as `{relDir}/~{name}` by default (any path template, " (2)" when the name is taken), instead of losing it; "Overwrite it: the old file is lost" is still a choice. The review shows where the old file goes, and undo moves the item back and returns the old file to its place
+- feat: files inside archives can be opened without extracting them, and compared side by side with the copy on disk (images, video, audio, PDF, text, bytes); so can any two files of "Compare folders" and of two archives
+- feat: files can be ticked in "Compare folders" and "Compare with archive": replace just those with the archive's version (keeping the old ones if you like), dedupe or merge just those, or trash, move or delete them
+- feat: "Compare folders" lets you choose the version to keep where files differ (newer, larger, one folder's, or both), merges folders on different roots, and "Hash now" reads files that are only known to have the same size
+- feat: Duplicates → Archives sharing files finds archives holding the same files, compares two of them, and removes one that another contains
+- feat: "Extract…" on an archive plans extracting all of it to a folder you choose; "Repair…" is also in the list of extracted archives, and copies can be deleted instead of trashed
+- feat: "Check both sides" (or "Test" on an archive) reads every file inside the archive too, so you know it can still be extracted
+- feat: "Keep this" on a copy in a duplicate group keeps exactly that one; similar folders can be deduped without opening the comparison
+- feat: the Backup page lists files that are only on the backup and restores them, acts on several ticked files, and sends missing files to the backup when that instance accepts them (new setting, off by default)
+- fix: removing an extracted copy no longer takes files whose CRC32 check failed, and right before a file is removed its counterpart is checked: the archive must really give it back, or the extracted files must match
+- fix: a plan can no longer remove both an archive and its extracted files; the review warns, and the second one is skipped
+- feat: development builds of a branch: the tag `v<VERSION>-dev` publishes the images `latest-dev` and `<VERSION>-dev` and a draft release with the desktop apps
+
 ## v0.1.16 — 2026-12-23
 
 - feat: search is much faster on large indexes: the first page comes straight from the size or date index or from one read of the table, "Load more" no longer counts all matches again, and the last results stay on screen while a changed filter or sort loads

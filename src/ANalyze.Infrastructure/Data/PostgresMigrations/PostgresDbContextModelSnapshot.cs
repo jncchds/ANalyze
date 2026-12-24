@@ -31,6 +31,10 @@ namespace ANalyze.Infrastructure.Data.PostgresMigrations
 
                     NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
 
+                    b.Property<long?>("ArchiveId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("archiveid");
+
                     b.Property<long?>("EntryId")
                         .HasColumnType("bigint")
                         .HasColumnName("entryid");
@@ -78,6 +82,10 @@ namespace ANalyze.Infrastructure.Data.PostgresMigrations
                         .HasColumnType("integer")
                         .HasColumnName("planid");
 
+                    b.Property<bool>("ReplaceTarget")
+                        .HasColumnType("boolean")
+                        .HasColumnName("replacetarget");
+
                     b.Property<int>("RootId")
                         .HasColumnType("integer")
                         .HasColumnName("rootid");
@@ -96,6 +104,10 @@ namespace ANalyze.Infrastructure.Data.PostgresMigrations
                         .HasColumnType("text")
                         .HasColumnName("targetpath")
                         .UseCollation("C");
+
+                    b.Property<int?>("TargetRootId")
+                        .HasColumnType("integer")
+                        .HasColumnName("targetrootid");
 
                     b.Property<string>("UndoPath")
                         .HasColumnType("text")
@@ -455,6 +467,15 @@ namespace ANalyze.Infrastructure.Data.PostgresMigrations
 
                     NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("EntryId"));
 
+                    b.Property<string>("BadMemberPaths")
+                        .HasColumnType("text")
+                        .HasColumnName("badmemberpaths")
+                        .UseCollation("C");
+
+                    b.Property<int>("BadMembers")
+                        .HasColumnType("integer")
+                        .HasColumnName("badmembers");
+
                     b.Property<string>("Error")
                         .HasColumnType("text")
                         .HasColumnName("error")
@@ -488,6 +509,15 @@ namespace ANalyze.Infrastructure.Data.PostgresMigrations
                     b.Property<bool>("Streamed")
                         .HasColumnType("boolean")
                         .HasColumnName("streamed");
+
+                    b.Property<string>("TestError")
+                        .HasColumnType("text")
+                        .HasColumnName("testerror")
+                        .UseCollation("C");
+
+                    b.Property<long?>("TestedAt")
+                        .HasColumnType("bigint")
+                        .HasColumnName("testedat");
 
                     b.HasKey("EntryId");
 
@@ -601,6 +631,41 @@ namespace ANalyze.Infrastructure.Data.PostgresMigrations
                     b.HasIndex("LocalRootId", "LocalRelPath");
 
                     b.ToTable("backupfiles");
+                });
+
+            modelBuilder.Entity("ANalyze.Domain.BackupOnlyFile", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("Hash")
+                        .HasColumnType("text")
+                        .HasColumnName("hash")
+                        .UseCollation("C");
+
+                    b.Property<string>("LocalRelPath")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("localrelpath")
+                        .UseCollation("C");
+
+                    b.Property<int>("LocalRootId")
+                        .HasColumnType("integer")
+                        .HasColumnName("localrootid");
+
+                    b.Property<long>("Size")
+                        .HasColumnType("bigint")
+                        .HasColumnName("size");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("LocalRootId", "LocalRelPath");
+
+                    b.ToTable("backuponlyfiles");
                 });
 
             modelBuilder.Entity("ANalyze.Domain.Category", b =>

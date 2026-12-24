@@ -39,6 +39,7 @@ public class AnalyzeDbContext : DbContext
     public DbSet<EntryAnnotation> Annotations => Set<EntryAnnotation>();
     public DbSet<IntegrationItem> IntegrationItems => Set<IntegrationItem>();
     public DbSet<BackupFile> BackupFiles => Set<BackupFile>();
+    public DbSet<BackupOnlyFile> BackupOnlyFiles => Set<BackupOnlyFile>();
     public DbSet<ArchiveListing> ArchiveListings => Set<ArchiveListing>();
     public DbSet<ArchiveMember> ArchiveMembers => Set<ArchiveMember>();
     public DbSet<ArchiveExtraction> ArchiveExtractions => Set<ArchiveExtraction>();
@@ -139,6 +140,8 @@ public class AnalyzeDbContext : DbContext
             e.HasIndex(x => x.EntryId);
             e.HasIndex(x => new { x.IsDir, x.State });
         });
+
+        m.Entity<BackupOnlyFile>(e => e.HasIndex(x => new { x.LocalRootId, x.LocalRelPath }));
 
         m.Entity<ArchiveListing>(e => e.HasKey(x => x.EntryId));
         m.Entity<ArchiveMember>(e => e.HasIndex(x => x.ArchiveId));

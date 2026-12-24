@@ -6,7 +6,7 @@ using System.Text.Json;
 namespace ANalyze.Integrations.Backup;
 
 /// <summary>Reads the backup export of the parent ANalyze (<see cref="BackupExport"/>).</summary>
-internal sealed class ParentClient(HttpClient http, string url, string? token)
+internal sealed class ParentClient(HttpClient http, string url, string? token, HttpClient? uploads = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -130,9 +130,58 @@ internal sealed class ParentClient(HttpClient http, string url, string? token)
         return res;
     }
 
-    private HttpRequestMessage Request(string path)
+    /// <summary>
+    /// Creates a file on the parent. <see cref="IOException"/> when it cannot take this one (it has a file there, no space);
+    /// <see cref="InvalidOperationException"/> when it takes none.
+    /// </summary>
+    public async Task SendAsync(int rootId, string relPath, string hash, long mtime, Stream file, long size, Action<int> onBytes, CancellationToken ct)
     {
-        var req = new HttpRequestMessage(HttpMethod.Get, _base + path);
+        using var req = Request(BackupUpload.Query(rootId, relPath, hash, mtime), HttpMethod.Put);
+        req.Content = new BackupUpload.CountedContent(file, size, onBytes);
+        // The parent may refuse without reading the file.
+        req.Headers.ExpectContinue = true;
+        // A client's timeout covers sending the whole body, and a large file takes as long as it takes.
+        using var res = await (uploads ?? http).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (res.IsSuccessStatusCode)
+        {
+            return;
+        }
+
+        if (res.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed)
+        {
+            throw new InvalidOperationException("The parent is too old to receive files: update its ANalyze.");
+        }
+
+        if (res.StatusCode == HttpStatusCode.Unauthorized)
+        {
+            Check(res, token);
+        }
+
+        var problem = await res.Content.ReadAsStringAsync(ct);
+        try
+        {
+            problem = JsonSerializer.Deserialize<JsonElement>(problem).GetProperty("detail").GetString() ?? problem;
+        }
+        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            problem = $"The parent answered {(int)res.StatusCode}.";
+        }
+
+        throw res.StatusCode == HttpStatusCode.Forbidden ? new InvalidOperationException(problem) : new IOException(problem);
+    }
+
+    /// <summary>Tells the parent which folders got files, so it scans them.</summary>
+    public async Task ReceivedAsync(ReceivedFolders folders, CancellationToken ct)
+    {
+        using var req = Request("/backup/received", HttpMethod.Post);
+        req.Content = JsonContent.Create(folders, options: Json);
+        using var res = await http.SendAsync(req, ct);
+        Check(res, token);
+    }
+
+    private HttpRequestMessage Request(string path, HttpMethod? method = null)
+    {
+        var req = new HttpRequestMessage(method ?? HttpMethod.Get, _base + path);
         if (token is not null)
         {
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);

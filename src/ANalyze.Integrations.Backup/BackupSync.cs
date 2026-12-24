@@ -72,6 +72,9 @@ public sealed class BackupSync(DbConnection conn, RootRegistry roots, IReadOnlyL
 
     private const int Sample = 200;
 
+    /// <summary>Files only the parent has that are kept, the largest first.</summary>
+    public const int MaxBackupOnly = 100_000;
+
     public static bool FolderSynced(int children, int synced, bool identical) =>
         identical || (children > 0 && synced >= children * BackupStates.FolderThreshold);
 
@@ -336,6 +339,13 @@ public sealed class BackupSync(DbConnection conn, RootRegistry roots, IReadOnlyL
                 INSERT INTO BackupFiles (State, IsDir, EntryId, LocalRootId, LocalRelPath, Size, ParentSize, ParentHash, Verified, Children, SyncedChildren)
                 SELECT b.State, e.IsDir, e.Id, e.RootId, e.RelPath, CASE WHEN e.IsDir = TRUE THEN e.TotalSize ELSE e.Size END, b.ParentSize, b.ParentHash, b.Verified, b.Children, b.Synced
                 FROM BackupResult b JOIN Entries e ON e.Id = b.Id
+                """, tx);
+            // Files the parent has and this instance does not: deleted or renamed here, or never here.
+            Exec("DELETE FROM BackupOnlyFiles", tx);
+            Exec($"""
+                INSERT INTO BackupOnlyFiles (LocalRootId, LocalRelPath, Size, Hash)
+                SELECT p.RootId, p.RelPath, p.Size, p.Hash FROM ParentStage p LEFT JOIN Entries e ON e.RootId = p.RootId AND e.RelPath = p.RelPath
+                WHERE p.IsDir = FALSE AND e.Id IS NULL ORDER BY p.Size DESC LIMIT {MaxBackupOnly}
                 """, tx);
             tx.Commit();
         }

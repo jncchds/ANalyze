@@ -40,7 +40,13 @@ public sealed record SearchFilter
     public string? Sort { get; init; }
     public bool? Asc { get; init; }
 
-    private bool Folders => Dirs == true || EmptyDirs == true;
+    internal bool Folders => Dirs == true || EmptyDirs == true;
+
+    /// <summary>All files (of a root), in some order.</summary>
+    internal bool Everything => this with { Sort = null, Asc = null, RootId = null } == new SearchFilter();
+
+    /// <summary>What the results are sorted by; anything unknown is the size.</summary>
+    internal string SortColumn => Sort?.ToLowerInvariant() is { } s and ("name" or "path" or "mtime" or "atime" or "files") ? s : "size";
 
     /// <summary>
     /// No part of the filter narrows the search to a small range of an index (folder, extension, size, recent changes, content hash,

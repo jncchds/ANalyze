@@ -41,6 +41,7 @@ interface AppSettings {
   hashAllFiles: boolean
   verifyAfterDays: number
   verifyMaxGb: number
+  acceptBackupUploads: boolean
   trashRetentionDays: number
   planTarget: PlanTarget
   verifyHashBeforeDelete: boolean
@@ -301,6 +302,12 @@ export default function Settings() {
                 <input className="input w-24" type="number" min={0} value={s.verifyMaxGb} onChange={(e) => set({ verifyMaxGb: Number(e.target.value) })} />
               </Field>
             </div>
+            <Toggle
+              checked={s.acceptBackupUploads}
+              onChange={(v) => set({ acceptBackupUploads: v })}
+              label="Accept files from other ANalyze instances"
+              hint="For a backup server: an instance that has this one as its parent may add files its backup lacks. It can never change, replace or delete a file here."
+            />
           </div>
         </Section>
 

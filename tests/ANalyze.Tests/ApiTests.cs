@@ -283,3 +283,167 @@ public class ScanAndActionTests
         Assert.Equal("ai", found.GetProperty("items")[0].GetProperty("categorySource").GetString());
     }
 }
+
+public class JobCancelTests
+{
+    [Fact]
+    public async Task Each_job_stops_on_its_own_and_stop_all_stops_every_one()
+    {
+        await using var app = new TestApp();
+        using var http = app.CreateClient();
+        await app.ScanAsync(http);
+        var board = app.Services.GetRequiredService<JobBoard>();
+
+        // Nothing runs: stopping one kind finds nothing, stopping all stops nothing.
+        Assert.Equal(HttpStatusCode.NotFound, (await http.PostAsync("/api/v1/jobs/scan/cancel", null)).StatusCode);
+        var none = await (await http.PostAsync("/api/v1/jobs/cancel", null)).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(0, none.GetProperty("stopped").GetArrayLength());
+
+        // Applying rules waits while the index is held exclusively; it is its own job ("rules"), not the scan's.
+        var held = await app.Services.GetRequiredService<JobLock>().AcquireAsync("test", CancellationToken.None);
+        try
+        {
+            Assert.Equal(HttpStatusCode.Accepted, (await http.PostAsync("/api/v1/rules/apply", null)).StatusCode);
+            await WaitStateAsync(board, JobKinds.Rules, JobStates.Queued);
+            Assert.Equal(HttpStatusCode.Conflict, (await http.PostAsync("/api/v1/rules/apply", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.NoContent, (await http.PostAsync("/api/v1/jobs/rules/cancel", null)).StatusCode);
+            await WaitStateAsync(board, JobKinds.Rules, JobStates.Cancelled);
+            Assert.NotEqual("Applying rules", board.Get(JobKinds.Scan)?.Title);
+
+            // Stop all: the waiting rules job is stopped and named in the answer.
+            await WaitGoneAsync(app.Services.GetRequiredService<JobCancels>(), JobKinds.Rules);
+            Assert.Equal(HttpStatusCode.Accepted, (await http.PostAsync("/api/v1/rules/apply", null)).StatusCode);
+            await WaitStateAsync(board, JobKinds.Rules, JobStates.Queued);
+            var all = await (await http.PostAsync("/api/v1/jobs/cancel", null)).Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Contains("rules", all.GetProperty("stopped").EnumerateArray().Select(k => k.GetString()));
+            await WaitStateAsync(board, JobKinds.Rules, JobStates.Cancelled);
+        }
+        finally
+        {
+            held.Dispose();
+        }
+
+        // Once stopped, rules can be applied again and run to the end.
+        await WaitGoneAsync(app.Services.GetRequiredService<JobCancels>(), JobKinds.Rules);
+        Assert.Equal(HttpStatusCode.Accepted, (await http.PostAsync("/api/v1/rules/apply", null)).StatusCode);
+        await WaitStateAsync(board, JobKinds.Rules, JobStates.Completed);
+    }
+
+    private static async Task WaitStateAsync(JobBoard board, string kind, string state)
+    {
+        for (var i = 0; i < 400 && board.Get(kind)?.State != state; i++)
+        {
+            await Task.Delay(25);
+        }
+
+        Assert.Equal(state, board.Get(kind)?.State);
+    }
+
+    /// <summary>The cancelled job reports before its registration is disposed; wait for that too.</summary>
+    private static async Task WaitGoneAsync(JobCancels cancels, string kind)
+    {
+        for (var i = 0; i < 400 && cancels.Running.Contains(kind); i++)
+        {
+            await Task.Delay(25);
+        }
+    }
+}
+
+public class OverwriteKeepTests
+{
+    [Fact]
+    public async Task A_move_that_overwrites_keeps_the_old_file_renamed_and_undo_puts_both_back()
+    {
+        await using var app = new TestApp();
+        var dir = Path.Combine(app.Library, "ow");
+        Directory.CreateDirectory(Path.Combine(dir, "dst"));
+        File.WriteAllText(Path.Combine(dir, "note.txt"), "new version");
+        File.WriteAllText(Path.Combine(dir, "dst", "note.txt"), "old version");
+        File.WriteAllText(Path.Combine(dir, "dst", "~note.txt"), "already there");
+        using var http = app.CreateClient();
+        await app.ScanAsync(http);
+        var id = (await http.GetFromJsonAsync<JsonElement>("/api/v1/search?q=ow/note.txt")).GetProperty("items")[0].GetProperty("id").GetInt64();
+
+        var res = await http.PostAsJsonAsync("/api/v1/plans",
+            new { entryIds = new[] { id }, op = "move", destination = "ow/dst", conflict = "overwrite", keepOverwritten = "{relDir}/~{name}" }, TestApp.Json);
+        res.EnsureSuccessStatusCode();
+        var planId = (await res.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetInt32();
+        var item = (await http.GetFromJsonAsync<JsonElement>($"/api/v1/plans/{planId}")).GetProperty("page").GetProperty("items")[0];
+        Assert.Equal("ow/dst/note.txt", item.GetProperty("targetPath").GetString());
+        // "~note.txt" is taken: the kept copy gets " (2)".
+        Assert.Equal("ow/dst/~note (2).txt", item.GetProperty("keepPath").GetString());
+
+        (await http.PostAsync($"/api/v1/plans/{planId}/apply", null)).EnsureSuccessStatusCode();
+        var plan = await app.WaitPlanAsync(http, planId, "done", "failed");
+        Assert.Equal(1, plan.GetProperty("summary").GetProperty("done").GetInt32());
+        Assert.Equal("new version", File.ReadAllText(Path.Combine(dir, "dst", "note.txt")));
+        Assert.Equal("old version", File.ReadAllText(Path.Combine(dir, "dst", "~note (2).txt")));
+        Assert.False(File.Exists(Path.Combine(dir, "note.txt")));
+
+        (await http.PostAsync($"/api/v1/plans/{planId}/undo", null)).EnsureSuccessStatusCode();
+        await app.WaitPlanAsync(http, planId, "undone");
+        Assert.Equal("new version", File.ReadAllText(Path.Combine(dir, "note.txt")));
+        Assert.Equal("old version", File.ReadAllText(Path.Combine(dir, "dst", "note.txt")));
+        Assert.False(File.Exists(Path.Combine(dir, "dst", "~note (2).txt")));
+        Assert.Equal("already there", File.ReadAllText(Path.Combine(dir, "dst", "~note.txt")));
+    }
+}
+
+public class FolderCleanupTests
+{
+    [Fact]
+    public async Task Similar_folders_are_ranked_and_merging_a_into_b_leaves_a_only_what_b_lacks()
+    {
+        await using var app = new TestApp();
+        var (a, b) = (Path.Combine(app.Library, "cmpA"), Path.Combine(app.Library, "cmpB"));
+        Directory.CreateDirectory(a);
+        Directory.CreateDirectory(b);
+        byte[] Bytes(int n, byte seed) => Enumerable.Range(0, n).Select(i => (byte)(i * 7 + seed)).ToArray();
+        File.WriteAllBytes(Path.Combine(a, "same.bin"), Bytes(5_000, 1));
+        File.WriteAllBytes(Path.Combine(b, "same.bin"), Bytes(5_000, 1));
+        File.WriteAllBytes(Path.Combine(a, "renamed.bin"), Bytes(3_001, 2));
+        File.WriteAllBytes(Path.Combine(b, "other-name.bin"), Bytes(3_001, 2));
+        File.WriteAllBytes(Path.Combine(a, "diff.bin"), Bytes(4_003, 3));
+        File.WriteAllBytes(Path.Combine(b, "diff.bin"), Bytes(4_003, 4));
+        File.WriteAllText(Path.Combine(a, "onlyA.txt"), "only in A");
+        using var http = app.CreateClient();
+        await app.ScanAsync(http);
+
+        // The pair is listed with how alike the two are: 8,001 shared bytes of A's 12,013 (A is the larger, with onlyA.txt).
+        var pairs = await http.GetFromJsonAsync<JsonElement>("/api/v1/duplicates/folders?sort=similar");
+        var pair = pairs.EnumerateArray().Single(p => p.GetProperty("a").GetProperty("relPath").GetString() is "cmpA" or "cmpB"
+            && p.GetProperty("b").GetProperty("relPath").GetString() is "cmpA" or "cmpB");
+        Assert.Equal(8_001, pair.GetProperty("sharedBytes").GetInt64());
+        Assert.Equal(2, pair.GetProperty("sharedFiles").GetInt64());
+        Assert.Equal(Math.Round(8_001d / 12_013, 4), pair.GetProperty("similarity").GetDouble());
+        var none = await http.GetFromJsonAsync<JsonElement>("/api/v1/duplicates/folders?min=0.99");
+        Assert.DoesNotContain(none.EnumerateArray(), p => p.GetProperty("a").GetProperty("relPath").GetString() is "cmpA" or "cmpB");
+
+        async Task<long> Id(string q) => (await http.GetFromJsonAsync<JsonElement>($"/api/v1/search?q={q}")).GetProperty("items")[0].GetProperty("id").GetInt64();
+        var (idA, idB) = (await Id("cmpA/same.bin"), await Id("cmpB/same.bin"));
+
+        var res = await http.PostAsJsonAsync("/api/v1/duplicates/compare/plan", new { keep = idB, other = idA, merge = true, op = "trash" }, TestApp.Json);
+        res.EnsureSuccessStatusCode();
+        var id = (await res.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetInt32();
+        var plan = await http.GetFromJsonAsync<JsonElement>($"/api/v1/plans/{id}");
+        var items = plan.GetProperty("page").GetProperty("items").EnumerateArray().ToDictionary(i => i.GetProperty("sourcePath").GetString()!);
+        // diff.bin has other content at the same path in B: left alone.
+        Assert.Equal(["cmpA/onlyA.txt", "cmpA/renamed.bin", "cmpA/same.bin"], items.Keys.Order());
+        Assert.Equal("cmpB/same.bin", items["cmpA/same.bin"].GetProperty("keepPath").GetString());
+        Assert.Equal("cmpB/other-name.bin", items["cmpA/renamed.bin"].GetProperty("keepPath").GetString());
+        Assert.Equal("move", items["cmpA/onlyA.txt"].GetProperty("op").GetString());
+        Assert.Equal("cmpB/onlyA.txt", items["cmpA/onlyA.txt"].GetProperty("targetPath").GetString());
+        Assert.All(items.Values, i => Assert.True(i.GetProperty("included").GetBoolean()));
+
+        (await http.PostAsync($"/api/v1/plans/{id}/apply", null)).EnsureSuccessStatusCode();
+        plan = await app.WaitPlanAsync(http, id, "done", "failed");
+        Assert.Equal(3, plan.GetProperty("summary").GetProperty("done").GetInt32());
+        Assert.Equal(["diff.bin"], Directory.GetFiles(a).Select(Path.GetFileName));
+        Assert.Equal("only in A", File.ReadAllText(Path.Combine(b, "onlyA.txt")));
+        Assert.True(File.Exists(Path.Combine(b, "same.bin")));
+
+        // Nothing is left to plan now: A's only file differs from B's.
+        var again = await http.PostAsJsonAsync("/api/v1/duplicates/compare/plan", new { keep = idB, other = await Id("cmpA/diff.bin") }, TestApp.Json);
+        Assert.Equal(HttpStatusCode.BadRequest, again.StatusCode);
+    }
+}

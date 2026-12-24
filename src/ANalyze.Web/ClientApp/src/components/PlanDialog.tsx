@@ -52,6 +52,7 @@ export const OP_TEXT: Record<ActionOp, string> = {
   delete: '⚠️ Delete permanently',
   restore: "🛟 Replace with the backup's copy",
   hardlink: '🔗 Hard link',
+  extract: '🗜 Extract from the archive',
 }
 
 /** The actions a plan can take here: restore only with the backup server (the ANalyze parent integration). */
@@ -162,6 +163,21 @@ export function usePlanChoice(enabled = true) {
   return { existing, field }
 }
 
+export type DedupeOp = 'trash' | 'hardlink' | 'delete'
+
+/** What happens to the copies of a duplicate that are not kept. */
+export function DedupeOpField({ op, setOp, label = 'Other copies' }: { op: DedupeOp; setOp: (o: DedupeOp) => void; label?: string }) {
+  return (
+    <Field label={label}>
+      <select className="input" value={op} onChange={(e) => setOp(e.target.value as DedupeOp)}>
+        <option value="trash">Move to trash (undoable)</option>
+        <option value="hardlink">Replace with a hard link to the kept copy (keeps every path, frees the space)</option>
+        <option value="delete">Delete permanently</option>
+      </select>
+    </Field>
+  )
+}
+
 /** Request fields for an action chosen with {@link ActionFields}. */
 export function actionBody(op: ActionOp, destination: string, keep: string | null) {
   return { op, destination: op === 'move' ? destination : op === 'restore' ? (keep ?? undefined) : undefined }
@@ -196,6 +212,9 @@ export function PlanDialog({ open, onClose, entryIds, filter, damaged, count, si
   const [destination, setDestination] = useState('Archive/{relDir}/{name}')
   const keep = useKeepLocal()
   const [conflict, setConflict] = useState<ConflictPolicy>('rename')
+  // With Overwrite: where the file at the destination is kept (null = it is lost).
+  const [keepOverwritten, setKeepOverwritten] = useState<string | null>(DEFAULT_KEEP)
+  const [keepTemplate, setKeepTemplate] = useState(DEFAULT_KEEP)
   const [name, setName] = useState('')
 
   const tpl = templates.data?.find((t) => t.id === templateId)
@@ -206,6 +225,7 @@ export function PlanDialog({ open, onClose, entryIds, filter, damaged, count, si
       const body = {
         ...(tpl ? { op: effectiveOp } : actionBody(op, destination, keep.keep)),
         conflict: existing ? undefined : conflict,
+        keepOverwritten: effectiveOp === 'move' && (existing || conflict === 'overwrite') ? (keepOverwritten ?? undefined) : undefined,
         name: existing ? undefined : name || undefined,
         templateId: templateId || undefined,
         planId: existing?.id,
@@ -252,6 +272,28 @@ export function PlanDialog({ open, onClose, entryIds, filter, damaged, count, si
               <option value="overwrite">Overwrite (files only)</option>
             </select>
           </Field>
+        )}
+        {effectiveOp === 'move' && (existing ? existing.conflict === 'overwrite' : conflict === 'overwrite') && (
+          <div className="space-y-2 rounded-md bg-surface-2 p-2 text-sm">
+            <label className="flex flex-wrap items-center gap-2">
+              <input type="radio" className="accent-accent" checked={keepOverwritten !== null} onChange={() => setKeepOverwritten(keepTemplate)} />
+              Keep the file being overwritten as
+              <input
+                className="input w-64 py-1 font-mono"
+                value={keepTemplate}
+                onChange={(e) => {
+                  setKeepTemplate(e.target.value)
+                  setKeepOverwritten(e.target.value)
+                }}
+                aria-label="Where the overwritten file is kept"
+              />
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="radio" className="accent-accent" checked={keepOverwritten === null} onChange={() => setKeepOverwritten(null)} />
+              Overwrite it: the old file is lost (undo cannot bring it back)
+            </label>
+            {keepOverwritten !== null && <p className="text-xs muted">The template is filled in for the file at the destination; an existing name gets “(2)”. Undo puts it back.</p>}
+          </div>
         )}
         {!existing && (
           <Field label="Plan name (optional)">

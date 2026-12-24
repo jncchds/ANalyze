@@ -35,7 +35,7 @@
 | 📊 | **Overview** | Totals; size by category, type, extension, age and file size; largest files; "heaviest folders" (by files directly inside, so parents don't drown out the real culprits). |
 | 🗂️ | **Browse** | The folder tree as a sized list or a treemap, with multi-select and integration labels (e.g. Plex titles). Compares each folder with the disk, so files that aren't scanned yet show up too. |
 | 🔎 | **Search** | By name, path, category, type, extension, tag, size, age, folder name, duplicates, hard links, sparse files… Every result set can become a cleanup plan. |
-| 👯 | **Duplicates** | Same size → quick hash → full hash (xxHash128). Hard links are recognized and never counted. *Similar folders* finds folder pairs that share many identical files (copied backups, extracted archives). **Compare folders** sets the folders two copies of a duplicate are in side by side, file by file (same, only in one, other size or content, moved), one level up at a click. |
+| 👯 | **Duplicates** | Same size → quick hash → full hash (xxHash128). Hard links are recognized and never counted. *Similar folders* finds folder pairs that share many identical files (copied backups, extracted archives), with how alike they are ("92% alike"), ranked by shared space or by likeness and filtered down to near copies. **Compare folders** sets the folders two copies of a duplicate are in side by side, file by file (same, only in one, other size or content, moved), one level up at a click; **Dedupe or merge…** then plans removing one folder's copies of what the other has, or merging it into the other (the files only it has move there, and you choose which version wins where they differ). *Archives sharing files* compares archives with each other. |
 | 💡 | **Insights** | Dependency folders (node_modules, venvs…), caches & temp files, incomplete downloads, OS/NAS junk, files named like copies, huge/stale files, empty files and folders, broken symlinks, growth since the previous scan. |
 | 🏷️ | **Categories & rules** | ~35 built-in rules and 19 categories out of the box; edit them or add your own with a live preview of matching files; import/export as JSON. |
 | ✨ | **AI** *(optional)* | Any OpenAI-compatible API (OpenAI, Ollama, LM Studio, vLLM, OpenRouter…) classifies files no rule recognizes and proposes new rules for you to accept. |
@@ -85,7 +85,11 @@ later scans only look at what changed (size, mtime, inode), so they are much fas
 - **Walk first, the rest in the background** — a scan only holds the index to itself while it walks the folders. File
   types, categories, archives, hashes, duplicates and re-verification then run in the background (*Processing* in the
   sidebar), next to integration syncs and the AI, and step aside whenever the next scan or a plan needs the index;
-  they carry on afterwards where they were. **Stop** in the sidebar stops them; the next scan picks the work up again.
+  they carry on afterwards where they were. The **✕** next to *Processing* in the sidebar stops them; the next scan
+  picks the work up again.
+- **Stop any job** — every job in the sidebar's Activity (a scan, processing, a plan being applied, emptying the
+  trash, an integration sync, applying rules, an AI run) has its own **✕**; **Stop all** appears when more than one
+  runs or waits.
 - **Other filesystems** — disks, shares, ZFS datasets or btrfs subvolumes mounted *below* a root are entered unless
   *Descend into other filesystems* is turned off in **Settings → Scanning**. Then they are marked "not scanned" in Browse
   and listed in the activity log, and you choose the ones to enter under *Other filesystems to enter* (e.g.
@@ -188,7 +192,8 @@ To go back to SQLite, remove the two `ANalyze__Database__…` variables (the old
    says which draft plan has the file.
 2. The review page lists every item with its target; untick anything to keep, change an item's action (or the action of
    every item shown), and **Show** opens the file in Browse. Conflicts (destination exists) are resolved by the chosen
-   policy (rename/skip/overwrite); items on read-only roots are excluded.
+   policy (rename/skip/overwrite); with *overwrite* the file being replaced is kept renamed (`{relDir}/~{name}` by
+   default, any path template) unless you choose to lose it, and undo puts it back. Items on read-only roots are excluded.
 3. **Apply** re-checks each item right before it runs: still there, same size and mtime. Duplicate removals also re-hash
    both copies, so a file that changed since the scan is skipped. When one plan both removes a duplicate and trashes the
    copy it keeps, the review warns about both and applying skips whichever comes second, so one copy always stays.
@@ -202,6 +207,13 @@ Files are grouped by size; a quick hash (first/middle/last 64 KB) filters candid
 xxHash128. Hashes are cached and recomputed only for changed files. The dedupe wizard keeps the oldest, newest,
 shortest-path, deepest-path, or a copy inside preferred folders, and trashes, deletes or **hard-links** the others
 (hard links keep every path working while storing the data once).
+
+**Compare folders → Dedupe…** does this for two whole folders (or a subfolder chosen in the comparison): pick the folder that keeps its files, and
+their copies in the other one are trashed, hard-linked or deleted — also those kept under another name, if you like. Files that differ, exist
+only there or have no content hash yet stay (**Hash now** reads the missing ones). **Merge** also moves over what only the other folder has,
+to another root too, and for files that differ you choose: leave both, the newer, the larger, one folder's version, or keep both. Tick files
+in the comparison to do any of this for those only, or to plan another action. **Compare** on a file shows both versions side by side (images,
+video, audio, PDF, text or bytes). In a duplicate group, **Keep this** keeps exactly that copy. Like everything else it becomes a plan you review first.
 
 ### Extracted archives
 
@@ -218,7 +230,23 @@ with every folder it was found extracted to under it, and shows:
   files of the chosen folder with their size in the archive and size and date on disk (click one to open it);
 - **Check against archive**: reads the extracted files and compares each with the CRC32 the archive stores for it, so
   you know the copy is intact without reading the archive; files that differ are listed;
-- plans to remove the archive (complete extractions only) or the extracted copy (only the files that came from the archive).
+- **Check both sides** also reads every file inside the archive, so you know it can still be extracted before you rely on it;
+- plans to remove the archive (complete extractions only) or the extracted copy (only the files that came from the archive);
+  what replaces a removed file is checked once more right before it goes;
+- **Repair from archive…** on the comparison page: extracts the damaged files again (cut short, another size, or another
+  CRC32 once checked) and the missing ones (with any missing folders), into a draft plan for review. Like replacing a
+  damaged file with the backup's copy, the damaged file goes to the trash or is kept (as `~name` by default); each file is
+  checked against the archive's size and CRC32 before it takes its place, and undo removes the created files and puts the
+  damaged ones back. A tar or `.gz` is read once for all the files a plan takes from it. Tick files to replace just those
+  with the archive's version, or to trash, move or delete them on disk.
+
+Any file in an archive can be looked at without extracting it, alone or next to the copy on disk: click it in the archive's
+listing, or **Compare** on the comparison page. (It is unpacked into the data folder's `members` cache, at most 4 GB.)
+**Extract…** on an archive plans extracting all of it, wherever you want.
+
+**Duplicates → Archives sharing files** finds archives with the same files in them, by size and CRC32: packed twice, older
+versions, or one inside another. **Compare** shows what each has that the other lacks; when one holds everything the other
+does, the contained one can be removed.
 
 tar, tar.gz, .gz, .xz, .zst… have no file index: turn on *Also list tar and compressed files* in **Settings → Archives**
 to decompress each one once (CRC32s are computed on the way; there is a size limit). Insights and the Search filter
@@ -313,7 +341,7 @@ How it decides:
 
 The **Backup** page shows how much is on the backup, corrupted and missing files, and a folder view with each folder's
 share; Browse labels every folder (*Synced*, *Not synced · 40%*) and each corrupted or missing file. The comparison runs
-after each scan of the child; the backup server only answers read-only requests, also while it scans. Downloading the
+after each scan of the child; the backup server only answers read-only requests (unless it accepts files, below), also while it scans. Downloading the
 backup server's file list doesn't wait for a scan on the child, and doesn't hold one up either.
 
 Hashing a large library takes a long time, so the comparison doesn't wait for it: it compares sizes where a hash is
@@ -357,6 +385,11 @@ and content hash, keeps the owner, permissions and date of the file it replaces,
 **Undo** puts it back. Files that are not damaged, identical or not on the backup are listed but left out. Damaged files
 can get any other action too (*Another action for all…*, or *another action…* in the file panel).
 
+**Only on the backup** lists files the backup still has that are gone here; tick them to plan bringing them back. **Send … to
+the backup** on the *Missing* tab copies files the backup lacks to it, once *Settings → Integrity & backups → Accept files from
+other ANalyze instances* is on there (off by default). The backup server only adds files, checked against their content hash; it
+never replaces or deletes one.
+
 **Not a backup of this**: when the comparison matched folders that are not backups of each other (a wrong detected
 mapping, or a backed-up folder that only looks alike), press *Not a backup of this* next to the backed-up folder, the
 folder in the folder view, or *Wrong match* next to a detected mapping. The pair is stored with the integration
@@ -394,6 +427,16 @@ ANALYZE_TEST_POSTGRES="Host=127.0.0.1;Username=postgres;Password=…" dotnet tes
 cd src/ANalyze.Web/ClientApp && npm ci && npm run typecheck && npm run lint && npm run build
 docker compose -f docker-compose.dev.yml up --build
 ```
+
+To try a branch before it is merged, tag it for a development build. The same command again moves the tag to a newer commit:
+
+```bash
+git tag -f "v$(cat VERSION)-dev" && git push -f origin "v$(cat VERSION)-dev"
+```
+
+It publishes the images `jncchds/analyze:latest-dev` and `:<VERSION>-dev`, and the desktop apps as a draft release `v<VERSION>-dev` (visible only to
+those who can write to the repository). `latest` and the real releases stay as they are. Running the workflow by hand on a branch does the same.
+Use a separate data folder to try one: it may change the database in a way the released version cannot read.
 
 Front-end hot reload: `npm run dev` in `ClientApp` proxies `/api` and `/hubs` to `http://127.0.0.1:5199`.
 The design and its rules are described in [AGENTS.md](AGENTS.md); changes per version are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
