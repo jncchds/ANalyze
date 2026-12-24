@@ -59,8 +59,8 @@ public class WastedSpaceTests
             // What the plan for a root really removes adds up to the same.
             var plan = await http.PostAsJsonAsync("/api/v1/plans/dedupe", new { keep = "preferredFolder", op = "trash", rootId = other, preferredFolders = new[] { "Photos" }, minSize = 100_000 }, TestApp.Json);
             var id = (await plan.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetInt32();
-            var items = (await http.GetFromJsonAsync<JsonElement>($"/api/v1/plans/{id}")).GetProperty("items");
-            Assert.Equal(1, items.GetArrayLength());
+            var summary = (await http.GetFromJsonAsync<JsonElement>($"/api/v1/plans/{id}")).GetProperty("summary");
+            Assert.Equal((1, 300_000L), (summary.GetProperty("included").GetInt32(), summary.GetProperty("bytes").GetInt64()));
         }
         finally
         {
