@@ -1,5 +1,11 @@
 # Release Notes
 
+## v0.1.18 — 2026-12-25
+
+- fix: with a root selected, "Wasted space" on Duplicates (the total, each group and the order) counts only what removing copies in that root can free; it also counted the copies in other roots
+- fix: "Free space" on the Overview adds up the disks of all roots, each disk or ZFS pool once, instead of showing the first root's
+- fix: the folder size history no longer grows forever: every scan of the last week is kept, then one per day, and after three months one per week
+
 ## v0.1.17 — 2026-12-24
 
 - feat: Search looks for the name while you type; a search you typed past is stopped, on the server too

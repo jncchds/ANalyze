@@ -23,8 +23,9 @@ public static class SystemEndpoints
 
     public sealed record ScanBody(int? RootId, string? SubPath, bool? SkipHashing);
 
+    /// <param name="Disk">The same for roots on one disk (or ZFS pool), whose free space must not be added up.</param>
     public sealed record RootDto(int Id, string Name, string Path, bool ReadOnly, bool Missing, DateTimeOffset? LastScanAt, long? RootEntryId,
-        long Size, long Files, long? DiskTotal, long? DiskFree);
+        long Size, long Files, long? DiskTotal, long? DiskFree, string? Disk);
 
     /// <summary>Cleanup-oriented built-in categories shown as "reclaimable" in the sidebar.</summary>
     private static readonly string[] Reclaimable = ["Dev junk", "Caches & temp", "Incomplete downloads", "System files"];
@@ -51,13 +52,15 @@ public static class SystemEndpoints
         {
             using var c = database.Open();
             var drives = SafeDrives();
+            var disks = OperatingSystem.IsLinux() ? MountTable.Read() : [];
             return roots.All.Select(r =>
             {
                 var (size, files) = r.RootEntryId is { } id
                     ? Sql.Query(c, "SELECT TotalSize, FileCount FROM Entries WHERE Id = @id", x => (x.GetInt64(0), x.GetInt64(1)), ("@id", id)).FirstOrDefault()
                     : (0, 0);
                 var drive = drives.Where(d => RootRegistry.IsUnder(d.Mount, r.Path) || d.Mount == "/").OrderByDescending(d => d.Mount.Length).FirstOrDefault();
-                return new RootDto(r.Id, r.Name, r.Path, r.ReadOnly, r.Missing, r.LastScanAt, r.RootEntryId, size, files, drive.Total, drive.Free);
+                return new RootDto(r.Id, r.Name, r.Path, r.ReadOnly, r.Missing, r.LastScanAt, r.RootEntryId, size, files, drive.Total, drive.Free,
+                    drive.Mount is null ? null : disks.GetValueOrDefault(drive.Mount, drive.Mount));
             }).ToList();
         });
 

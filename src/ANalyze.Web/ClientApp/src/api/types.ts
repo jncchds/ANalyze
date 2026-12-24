@@ -96,6 +96,8 @@ export interface Root {
   files: number
   diskTotal?: number
   diskFree?: number
+  /** The same for roots on one disk (or ZFS pool). */
+  disk?: string
 }
 
 export type PlanTarget = 'newPlan' | 'lastDraft'

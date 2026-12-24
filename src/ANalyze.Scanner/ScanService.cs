@@ -155,6 +155,7 @@ public sealed class ScanService(
                 foreach (var root in targets)
                 {
                     Snapshot(conn, run.Id, root.Id, s.HistoryDepth);
+                    SizeHistory.Thin(conn, root.Id, DateTimeOffset.UtcNow);
                 }
             }
         }
